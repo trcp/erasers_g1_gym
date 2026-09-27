@@ -1,0 +1,29 @@
+[workspace]
+authors = ["GAI-313 <nakatogawagai@gmail.com>"]
+channels = ["conda-forge"]
+name = "ngs_r1_gym"
+platforms = [
+    { platform = "linux-64", cuda = "12" },
+]
+version = "0.1.0"
+
+[dependencies]
+python = "3.11.*"
+pytorch = { version = ">=2.4", build = "*cuda*" }
+genesis-world = ">=1.4.0"
+gymnasium = ">=1.0.0"
+hydra-core = ">=1.3.0"
+pytest = ">=8.0.0"
+ruff = ">=0.8.0"
+
+[pypi-dependencies]
+rsl-rl-lib = "*"
+
+[tasks]
+test = "pytest tests/ -v"
+lint = "ruff check ."
+verify = "python scripts/verify_viewer.py"
+preprocess-urdf = "python scripts/preprocess_urdf.py"
+train = "python scripts/train.py"
+play = "python scripts/play.py"
+

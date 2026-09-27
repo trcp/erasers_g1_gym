@@ -1,0 +1,83 @@
+# Environment & Simulation Configuration for Unitree R1 Walking
+# Tuned based on SOTA Humanoid RL: ASAP, Humanoid-Gym, RuN, FastSAC
+
+name: r1_walk
+num_envs: 2048
+env_spacing: [2.5, 2.5]
+episode_length_s: 20.0
+genesis_logging_level: warning
+
+# Observation history stacking (frames)
+history_len: 4
+
+# Simulation & Control timings
+sim_dt: 0.005       # 200 Hz physics simulation [s]
+decimation: 4       # 50 Hz control policy frequency (dt = 0.02s)
+
+# Command ranges [min, max] (all units in meters and radians)
+# Deadband rules:
+# - lin_vel_x, lin_vel_y: exclude [-0.3, 0.3] m/s to prevent micro-stepping
+# - ang_vel_yaw: exclude [-0.087266, 0.087266] rad/s (5 degrees) to prevent micro-yaw rotation
+commands:
+  lin_vel_x: [-0.8, 1.2]          # Forward / backward velocity [m/s]
+  lin_vel_y: [-0.4, 0.4]          # Lateral velocity [m/s]
+  ang_vel_yaw: [-1.0, 1.0]        # Heading angular velocity [rad/s]
+  deadband_lin_vel_x: 0.3         # Exclude [-0.3, 0.3] [m/s]
+  deadband_lin_vel_y: 0.3         # Exclude [-0.3, 0.3] [m/s]
+  deadband_ang_vel_yaw: 0.087266  # Exclude [-5 deg, +5 deg] in [rad/s] (5 * pi / 180)
+  resampling_time_s: 8.0          # Resample commands every 8 seconds
+
+# Gait Clock signal
+gait:
+  frequency: 1.5                  # 1.5 Hz walking cycle (stance/swing alternation)
+
+# Observation normalization / scales
+obs_scales:
+  lin_vel: 2.0
+  ang_vel: 0.25
+  dof_pos: 1.0
+  dof_vel: 0.05
+  commands: 1.0
+
+# Reward function weights & coefficients (Kernel-based SOTA Structure)
+rewards:
+  # 1. Task tracking rewards (positive)
+  tracking_lin_vel: 2.5            # Exponential tracking of vx, vy commands
+  tracking_sigma_v: 0.25           # Kernel standard deviation
+  tracking_ang_vel: 1.5            # Exponential tracking of wz command
+  tracking_sigma_w: 0.25           # Kernel standard deviation
+  feet_contact: 1.0                # Gait phase matched foot contact reward
+  alive: 1.5                       # Alive bonus for sustained walking
+
+  # 2. Regularization & safety penalties (negative)
+  action_rate: -0.02               # 1st-order action change penalty: -||a_t - a_{t-1}||^2
+  action_smoothness: -0.01         # 2nd-order action change penalty: -||a_t - 2a_{t-1} + a_{t-2}||^2
+  dof_acc: -2.5e-7                 # Joint acceleration penalty: -||q_ddot||^2
+  dof_torques: -1.0e-5             # Torque / Energy cost penalty: -||tau||^2
+  orientation: -3.0                # Projected gravity XY penalty: -||g_xy||^2 (enhanced posture restoring)
+  feet_slip: -0.25                 # Feet velocity penalty during stance contact
+  feet_clearance: -2.5             # Clearance penalty for swing foot below target height
+  feet_target_clearance: 0.08      # Swing foot target clearance height [m]
+  base_height: -8.0                # Deviation from nominal base height penalty
+  nominal_base_height: 0.65        # Nominal standing pelvis height [m]
+  lin_vel_z: -1.0                  # Vertical bounce velocity penalty
+
+# Strict early termination criteria (prevent learning from deformed / collapsed postures)
+termination:
+  min_base_height: 0.55            # Pelvis height threshold (<0.55m immediate reset)
+  max_roll: 0.40                   # Roll threshold (23 deg = 0.40 rad)
+  max_pitch: 0.40                  # Pitch threshold (23 deg = 0.40 rad)
+
+# Domain randomization (DR) parameters
+domain_rand:
+  randomize_friction: true
+  friction_range: [0.5, 1.2]
+  randomize_base_mass: true
+  added_mass_range: [-0.10, 0.10]  # +/- 10%
+  randomize_com: true
+  com_displacement_range: [-0.015, 0.015] # +/- 1.5cm CoM offset
+  randomize_gains: true
+  gain_multiplier_range: [0.9, 1.1] # +/- 10% Kp/Kd
+  push_robots: true
+  push_interval_s: 6.0
+  max_push_vel_xy: 0.3             # Random impulse velocity [m/s]

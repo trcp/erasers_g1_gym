@@ -1,0 +1,13 @@
+defaults:
+  - env: r1_walk
+  - robot: unitree_r1
+  - train: r1_ppo
+  - _self_
+
+num_envs: null
+max_iterations: null
+headless: true
+seed: 42
+device: cuda:0
+checkpoint: null
+max_steps: null

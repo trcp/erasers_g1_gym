@@ -1,0 +1,3 @@
+[submodule "assets/robots/unitree_r1_description"]
+	path = assets/robots/unitree_r1_description
+	url = git@gitlab.com:nakatogawalabolatory/ngs/humanoid/unitree_r1_description.git
