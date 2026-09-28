@@ -49,24 +49,34 @@ rewards:
   feet_contact: 1.0                # Gait phase matched foot contact reward
   alive: 1.5                       # Alive bonus for sustained walking
 
-  # 2. Regularization & safety penalties (negative)
-  action_rate: -0.02               # 1st-order action change penalty: -||a_t - a_{t-1}||^2
-  action_smoothness: -0.01         # 2nd-order action change penalty: -||a_t - 2a_{t-1} + a_{t-2}||^2
-  dof_acc: -2.5e-7                 # Joint acceleration penalty: -||q_ddot||^2
-  dof_torques: -1.0e-5             # Torque / Energy cost penalty: -||tau||^2
+  # 2. Regularization & smoothness penalties (Anti-Jittering)
+  action_rate: -0.035              # 1st-order action change penalty: -||a_t - a_{t-1}||^2 (suppresses high-freq jitter)
+  action_smoothness: -0.04         # 2nd-order action change penalty: -||a_t - 2a_{t-1} + a_{t-2}||^2
+  dof_acc: -1.0e-6                 # Joint acceleration penalty: -||q_ddot||^2
+  dof_vel: -1.0e-4                 # Joint velocity damping penalty: -||q_dot||^2
+  dof_torques: -2.0e-5             # Torque / Energy cost penalty: -||tau||^2
+
+  # 3. Biomechanical posture penalties (Anti-Crouch & Natural Locomotion)
   orientation: -3.0                # Projected gravity XY penalty: -||g_xy||^2 (enhanced posture restoring)
-  feet_slip: -0.25                 # Feet velocity penalty during stance contact
-  feet_clearance: -2.5             # Clearance penalty for swing foot below target height
+  base_height: -12.0               # Deviation from nominal base height penalty (prevents lowering pelvis)
+  nominal_base_height: 0.71        # Nominal walking pelvis height [m] (matches robot scale)
+  knee_crouch: -3.0                # Knee over-flexion penalty (straightens legs, prevents crouch walking)
+  nominal_knee_angle: 0.40         # Nominal standing knee flexion [rad]
+  dof_pos_legs: -0.4               # Leg nominal posture deviation penalty
+  dof_pos_upper: -1.5              # Upper body (waist, arms, head) posture lock penalty
+  lin_vel_z: -1.5                  # Vertical bounce velocity penalty
+
+  # 4. Foot motion quality (Anti-Slip & Clearance)
+  feet_slip: -0.75                 # Feet velocity penalty during stance contact (eliminates dragging)
+  feet_clearance: -5.0             # Clearance penalty for swing foot below target height
   feet_target_clearance: 0.08      # Swing foot target clearance height [m]
-  base_height: -8.0                # Deviation from nominal base height penalty
-  nominal_base_height: 0.65        # Nominal standing pelvis height [m]
-  lin_vel_z: -1.0                  # Vertical bounce velocity penalty
 
 # Strict early termination criteria (prevent learning from deformed / collapsed postures)
 termination:
-  min_base_height: 0.55            # Pelvis height threshold (<0.55m immediate reset)
-  max_roll: 0.40                   # Roll threshold (23 deg = 0.40 rad)
-  max_pitch: 0.40                  # Pitch threshold (23 deg = 0.40 rad)
+  min_base_height: 0.62            # Pelvis height threshold (<0.62m immediate reset, prevents crawling)
+  max_roll: 0.35                   # Roll threshold (20 deg = 0.35 rad)
+  max_pitch: 0.35                  # Pitch threshold (20 deg = 0.35 rad)
+
 
 # Domain randomization (DR) parameters
 domain_rand:

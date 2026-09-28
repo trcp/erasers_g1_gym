@@ -52,7 +52,10 @@ All commands MUST be executed via `pixi` or `uv`:
   `pixi run python scripts/train.py +robot=r1 num_envs=2048 headless=True`
 - **Evaluate / Visualize Policy (Viewer)**:
   `pixi run python scripts/play.py +robot=g1_23dof checkpoint=logs/checkpoints/model_latest.pt`
+- **Record Evaluation Video (Offscreen or GUI)**:
+  `pixi run play record=True checkpoint=logs/checkpoints/model_latest.pt`
 - **Export Policy to ONNX**:
+
   `pixi run python scripts/export_onnx.py --checkpoint logs/checkpoints/model_latest.pt`
 
 ### Testing & Code Quality

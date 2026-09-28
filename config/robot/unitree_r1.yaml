@@ -17,28 +17,29 @@ default_kd: 3.0
 
 # Joint groups for specific stiffness/damping tuning (optimized for 25kg compact humanoid)
 joint_kp:
-  # Legs (high knee/hip stiffness, compliant ankle)
-  hip_pitch: 110.0
+  # Legs (enhanced knee/hip stiffness and firm ankle support to prevent crouch)
+  hip_pitch: 120.0
   hip_roll: 110.0
   hip_yaw: 80.0
-  knee: 150.0
-  ankle_pitch: 50.0
-  ankle_roll: 40.0
+  knee: 160.0
+  ankle_pitch: 70.0
+  ankle_roll: 50.0
   # Upper body
   waist: 80.0
   arm: 40.0
   head: 20.0
 
 joint_kd:
-  hip_pitch: 4.5
+  hip_pitch: 5.0
   hip_roll: 4.5
   hip_yaw: 3.0
-  knee: 6.0
-  ankle_pitch: 3.5
-  ankle_roll: 3.0
+  knee: 7.0
+  ankle_pitch: 4.5
+  ankle_roll: 3.5
   waist: 3.0
   arm: 2.0
   head: 1.0
+
 
 # Action scaling: target_angle = default_angle + action_scale * action
 action_scale: 0.25

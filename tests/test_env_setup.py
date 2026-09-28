@@ -12,7 +12,7 @@ import torch
 def init_genesis():
     import genesis as gs
 
-    if not getattr(gs, "_is_initialized", False):
+    if not getattr(gs, "_initialized", False):
         gs.init(backend=gs.gpu if torch.cuda.is_available() else gs.cpu, logging_level="warning")
     yield
 
@@ -25,7 +25,8 @@ def test_genesis_import_and_init():
     import genesis as gs
 
     assert gs.__version__ is not None
-    assert getattr(gs, "_is_initialized", True)
+    assert getattr(gs, "_initialized", True)
+
 
 
 def test_unitree_r1_asset_exists():

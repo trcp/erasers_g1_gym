@@ -58,6 +58,7 @@ def print_diagnostic_report(
     current_ep_len: torch.Tensor,
     initial_survivors_at_10s: int,
     initial_survivors_at_20s: int,
+    recorded_video: Path | None = None,
 ) -> None:
     """Print comprehensive long-horizon quantitative evaluation and model diagnostic report."""
     total_sim_time = step_count * dt
@@ -69,9 +70,13 @@ def print_diagnostic_report(
     print("      UNITREE R1 LONG-HORIZON POLICY DIAGNOSTIC & EVALUATION REPORT      ")
     print("=" * 76)
     print(f"Model Checkpoint : {checkpoint_file}")
+    if recorded_video is not None and recorded_video.exists():
+        video_size_mb = recorded_video.stat().st_size / (1024 * 1024)
+        print(f"Recorded Video   : {recorded_video} ({video_size_mb:.2f} MB)")
     print(f"Evaluation Time  : {total_sim_time:.2f} s ({step_count} simulation steps)")
     print(f"Evaluated Robots : {num_envs} independent vectorized environments")
     print("-" * 76)
+
 
     if not eval_stats["lin_vel_error"]:
         print("No evaluation steps were collected.")
@@ -208,15 +213,38 @@ def play(cfg: DictConfig) -> None:
     cli_max_steps = cfg.get("max_steps")
     max_steps = int(cli_max_steps) if cli_max_steps is not None else 1000
 
+    # 6. Video recording configuration
+    record = bool(cfg.get("record", False))
+    record_dir_cfg = cfg.get("record_dir", "logs/videos")
+    record_dir = (root_dir / record_dir_cfg) if not Path(record_dir_cfg).is_absolute() else Path(record_dir_cfg)
+    record_filename = cfg.get("record_filename")
+    record_fps = cfg.get("record_fps")
+    record_fps = int(record_fps) if record_fps is not None else None
+    record_follow = bool(cfg.get("record_follow", True))
+    record_env_idx = int(cfg.get("record_env_idx", 0))
+    record_res = list(cfg.get("record_res", [1280, 720]))
+
+    env_cfg["record"] = record
+    env_cfg["record_dir"] = str(record_dir)
+    env_cfg["record_fps"] = record_fps
+    env_cfg["record_follow"] = record_follow
+    env_cfg["record_env_idx"] = record_env_idx
+    env_cfg["record_res"] = record_res
+
     print("=" * 76)
     print("NGS R1 Gym — Policy Playback & Long-Horizon Evaluation (play/eval)")
     print("=" * 76)
     print(f"Device             : {device}")
     print(f"Num Environments   : {num_envs} (vectorized multi-robot evaluation)")
     print(f"Viewer Mode        : {'Headless (Offscreen)' if headless else 'Interactive GUI (Genesis Viewer)'}")
+    print(f"Record Video       : {record}")
+    if record:
+        print(f"Record Output Dir  : {record_dir}")
+        print(f"Record Camera      : env_idx={record_env_idx}, res={record_res[0]}x{record_res[1]}, follow={record_follow}")
     print(f"Checkpoint File    : {checkpoint_file}")
     print(f"Evaluation Steps   : {max_steps} steps ({max_steps * 0.02:.1f} seconds)")
     print("=" * 76)
+
 
     # Initialize Environment
     env = UnitreeR1Env(
@@ -283,8 +311,24 @@ def play(cfg: DictConfig) -> None:
     initial_survivors_at_20s = num_envs
     checked_10s = False
 
+    # 7. Start video recording if requested
+    video_path: Path | None = None
+    if record:
+        record_dir.mkdir(parents=True, exist_ok=True)
+        if record_filename:
+            fn = str(record_filename)
+            video_filename = fn if fn.endswith(".mp4") else f"{fn}.mp4"
+        else:
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            ckpt_stem = checkpoint_file.stem if checkpoint_file.exists() else "zero_policy"
+            video_filename = f"eval_{ckpt_stem}_{timestamp}.mp4"
+        video_path = record_dir / video_filename
+        print(f"[Video Recording] Starting recording to: {video_path}")
+        env.start_recording(video_path, fps=record_fps)
+
     print("\nStarting evaluation loop. Press Ctrl+C in terminal to stop early and view diagnostic report.\n")
     try:
+
         while True:
             if max_steps is not None and step_count >= max_steps:
                 print(f"\nReached max_steps={max_steps} ({max_steps * dt:.1f}s).")
@@ -400,6 +444,12 @@ def play(cfg: DictConfig) -> None:
 
     except KeyboardInterrupt:
         print("\nEvaluation interrupted by user.")
+    finally:
+        if record and getattr(env, "is_recording", lambda: False)():
+            env.stop_recording()
+            if video_path is not None and video_path.exists():
+                file_size_mb = video_path.stat().st_size / (1024 * 1024)
+                print(f"\n[Video Recording] Evaluation video successfully saved to:\n  -> {video_path} ({file_size_mb:.2f} MB)")
 
     # 20s survival count
     initial_survivors_at_20s = int(torch.sum(~has_fallen).item())
@@ -417,7 +467,9 @@ def play(cfg: DictConfig) -> None:
         current_ep_len=current_ep_len,
         initial_survivors_at_10s=initial_survivors_at_10s,
         initial_survivors_at_20s=initial_survivors_at_20s,
+        recorded_video=video_path,
     )
+
 
 
 if __name__ == "__main__":

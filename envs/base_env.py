@@ -4,6 +4,7 @@ Provides Scene lifecycle and vectorized GPU tensor operations.
 """
 
 from abc import abstractmethod
+from pathlib import Path
 from typing import Any
 
 import genesis as gs
@@ -88,10 +89,11 @@ class BaseEnv(VecEnv):
         self.cfg = {**env_cfg, **robot_cfg}
 
         # Initialize Genesis if not initialized (default logging level: warning)
-        if not getattr(gs, "_is_initialized", False):
+        if not getattr(gs, "_initialized", False):
             backend = gs.gpu if "cuda" in str(self.device) else gs.cpu
             genesis_logging_level = str(env_cfg.get("genesis_logging_level", "warning"))
             gs.init(backend=backend, logging_level=genesis_logging_level)
+
 
         # Allocate common buffers
         self.obs_buf: dict[str, torch.Tensor] = {}
@@ -99,6 +101,35 @@ class BaseEnv(VecEnv):
         self.reset_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self.timeout_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self.extras: dict[str, Any] = {}
+
+        # Video recording state
+        self.record_video = bool(env_cfg.get("record", False))
+        self.camera: Any | None = None
+        self._is_recording = False
+
+    def start_recording(self, filename: str | Path, fps: int | None = None) -> None:
+        """Start recording camera view to video file."""
+        if self.camera is None:
+            raise RuntimeError(
+                "Camera is not initialized. Ensure 'record=True' is configured for the environment."
+            )
+        filepath = Path(filename)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        if fps is None:
+            fps = round(1.0 / self.dt)
+        self.camera.start_recording(save_to_filename=str(filepath), fps=fps)
+
+        self._is_recording = True
+
+    def stop_recording(self) -> None:
+        """Stop camera recording and finalize video file."""
+        if self.camera is not None and self._is_recording:
+            self.camera.stop_recording()
+            self._is_recording = False
+
+    def is_recording(self) -> bool:
+        """Return whether camera recording is active."""
+        return self._is_recording
 
     @abstractmethod
     def build_scene(self) -> None:
@@ -121,3 +152,4 @@ class BaseEnv(VecEnv):
     def reset(self) -> dict[str, torch.Tensor]:
         """Reset all environments."""
         raise NotImplementedError
+

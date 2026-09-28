@@ -127,9 +127,32 @@ class UnitreeR1Env(BaseEnv):
             )
         )
 
+        # Video recording camera setup
+        self.camera = None
+        if self.record_video:
+            cam_res = tuple(self.env_cfg.get("record_res", [1280, 720]))
+            cam_pos = tuple(self.env_cfg.get("record_pos", [2.5, -2.5, 1.5]))
+            cam_lookat = tuple(self.env_cfg.get("record_lookat", [0.0, 0.0, 0.6]))
+            cam_fov = float(self.env_cfg.get("record_fov", 50))
+            cam_env_idx = int(self.env_cfg.get("record_env_idx", 0))
+
+            self.camera = self.scene.add_camera(
+                res=cam_res,
+                pos=cam_pos,
+                lookat=cam_lookat,
+                fov=cam_fov,
+                GUI=False,
+                env_idx=cam_env_idx,
+            )
+
         # Build scene with vectorized environments
         env_spacing = tuple(self.env_cfg.get("env_spacing", [2.5, 2.5]))
         self.scene.build(n_envs=self.num_envs, env_spacing=env_spacing)
+
+        # Attach camera tracking to robot if configured
+        if self.camera is not None and bool(self.env_cfg.get("record_follow", True)):
+            self.camera.follow_entity(self.robot)
+
 
         # Motor DOFs (revolute joints: indices 6 through 31, 26 joints total)
         self.motor_dofs = list(range(6, 32))
@@ -404,8 +427,9 @@ class UnitreeR1Env(BaseEnv):
         self.feet_vel = all_links_vel[:, foot_indices, :]
         foot_contact_forces = all_contact_forces[:, foot_indices, :]
 
-        # Foot contact detection: vertical normal force > 5.0 N
-        self.feet_contact = foot_contact_forces[:, :, 2] > 5.0
+        # Foot contact detection: vertical normal force > 3.0 N (sensitive detection to prevent dragging)
+        self.feet_contact = foot_contact_forces[:, :, 2] > 3.0
+
 
     def _get_single_frame_obs(self) -> torch.Tensor:
         """
@@ -498,9 +522,10 @@ class UnitreeR1Env(BaseEnv):
         action_2nd_diff = self.actions - 2.0 * self.last_actions + self.last_last_actions
         p_action_smoothness = torch.sum(torch.square(action_2nd_diff), dim=1)
 
-        # 7. Regularization: Joint acceleration penalty: -||q_ddot||^2
+        # 7. Regularization: Joint acceleration & velocity penalties
         dof_acc = (self.dof_vel - self.last_dof_vel) / self.dt
         p_dof_acc = torch.sum(torch.square(dof_acc), dim=1)
+        p_dof_vel = torch.sum(torch.square(self.dof_vel), dim=1)
 
         # 8. Regularization: Torque / Energy cost penalty: -||tau||^2
         p_dof_torques = torch.sum(torch.square(self.dof_torques), dim=1)
@@ -522,10 +547,20 @@ class UnitreeR1Env(BaseEnv):
         clearance_err_r = torch.square(torch.clamp(target_clearance - feet_height[:, 1], min=0.0))
         p_feet_clearance = swing_l * clearance_err_l + swing_r * clearance_err_r
 
-        # 12. Base height deviation & vertical bounce velocity
-        nominal_h = float(w.get("nominal_base_height", 0.65))
+        # 12. Biomechanical: Base height deviation & vertical bounce velocity
+        nominal_h = float(w.get("nominal_base_height", 0.71))
         p_base_height = torch.square(self.base_pos[:, 2] - nominal_h)
         p_lin_vel_z = torch.square(base_lin_vel_local[:, 2])
+
+        # 13. Biomechanical: Knee anti-crouch penalty (straight-knee stance promotion)
+        knee_angles = self.dof_pos[:, [3, 9]]  # left_knee (3), right_knee (9)
+        nominal_knee = float(w.get("nominal_knee_angle", 0.40))
+        p_knee_crouch = torch.sum(torch.square(torch.clamp(knee_angles - nominal_knee, min=0.0)), dim=-1)
+
+        # 14. Biomechanical: Nominal posture regularization (legs and upper body)
+        dof_err = self.dof_pos - self.default_dof_pos.unsqueeze(0)
+        p_dof_pos_legs = torch.sum(torch.square(dof_err[:, :12]), dim=1)
+        p_dof_pos_upper = torch.sum(torch.square(dof_err[:, 12:]), dim=1)
 
         # Total weighted reward
         self.rew_buf = (
@@ -533,15 +568,19 @@ class UnitreeR1Env(BaseEnv):
             + float(w.get("tracking_ang_vel", 1.5)) * r_ang_vel
             + float(w.get("feet_contact", 1.0)) * r_feet_contact
             + float(w.get("alive", 1.5)) * r_alive
-            + float(w.get("action_rate", -0.02)) * p_action_rate
-            + float(w.get("action_smoothness", -0.01)) * p_action_smoothness
-            + float(w.get("dof_acc", -2.5e-7)) * p_dof_acc
-            + float(w.get("dof_torques", -1.0e-5)) * p_dof_torques
+            + float(w.get("action_rate", -0.035)) * p_action_rate
+            + float(w.get("action_smoothness", -0.04)) * p_action_smoothness
+            + float(w.get("dof_acc", -1.0e-6)) * p_dof_acc
+            + float(w.get("dof_vel", -1.0e-4)) * p_dof_vel
+            + float(w.get("dof_torques", -2.0e-5)) * p_dof_torques
             + float(w.get("orientation", -3.0)) * p_orientation
-            + float(w.get("feet_slip", -0.25)) * p_feet_slip
-            + float(w.get("feet_clearance", -2.5)) * p_feet_clearance
-            + float(w.get("base_height", -8.0)) * p_base_height
-            + float(w.get("lin_vel_z", -1.0)) * p_lin_vel_z
+            + float(w.get("feet_slip", -0.75)) * p_feet_slip
+            + float(w.get("feet_clearance", -5.0)) * p_feet_clearance
+            + float(w.get("base_height", -12.0)) * p_base_height
+            + float(w.get("knee_crouch", -3.0)) * p_knee_crouch
+            + float(w.get("dof_pos_legs", -0.4)) * p_dof_pos_legs
+            + float(w.get("dof_pos_upper", -1.5)) * p_dof_pos_upper
+            + float(w.get("lin_vel_z", -1.5)) * p_lin_vel_z
         )
 
         # Log episode metrics in extras
@@ -555,18 +594,23 @@ class UnitreeR1Env(BaseEnv):
             "pen_orientation": torch.mean(p_orientation).item(),
             "pen_feet_slip": torch.mean(p_feet_slip).item(),
             "pen_feet_clearance": torch.mean(p_feet_clearance).item(),
+            "pen_knee_crouch": torch.mean(p_knee_crouch).item(),
+            "pen_base_height": torch.mean(p_base_height).item(),
+            "pen_dof_pos_upper": torch.mean(p_dof_pos_upper).item(),
         }
+
 
     def _check_termination(self) -> None:
         """
         Check early termination criteria:
-          - Pelvis height < 0.55m (strict fall-down check)
-          - Excessive tilt: |roll| > 0.40 rad (23 deg) or |pitch| > 0.40 rad (23 deg)
+          - Pelvis height < 0.62m (strict fall-down & anti-crouch check)
+          - Excessive tilt: |roll| > 0.35 rad (20 deg) or |pitch| > 0.35 rad (20 deg)
           - Episode timeout
         """
-        min_height = float(self.term_cfg.get("min_base_height", 0.55))
-        max_roll = float(self.term_cfg.get("max_roll", 0.40))
-        max_pitch = float(self.term_cfg.get("max_pitch", 0.40))
+        min_height = float(self.term_cfg.get("min_base_height", 0.62))
+        max_roll = float(self.term_cfg.get("max_roll", 0.35))
+        max_pitch = float(self.term_cfg.get("max_pitch", 0.35))
+
 
         rpy = quat_to_rpy(self.base_quat)
         roll = torch.abs(rpy[:, 0])
