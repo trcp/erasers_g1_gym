@@ -1,6 +1,0 @@
-exclude = [
-    "assets",
-    ".pixi",
-    ".git",
-]
-line-length = 100

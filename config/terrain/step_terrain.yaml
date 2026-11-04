@@ -1,0 +1,14 @@
+# グリッド設定
+grid_size: [10, 10] # 生成されるグリッドのマス数
+cell_size: 2.5    # １セルあたりの大きさ（m）
+
+# 一般設定
+max_height: 0.5     # 生成される地形の最大高度（m）
+flat_late: 0.5      # Plane 下に配置する平坦タイルの割合（%），0.5 は 0.5%
+edge_blend_cells: 3 # Plane 地形への接続距離（セル数）
+resolution: 100     # 最終高さ配列の1タイル各軸の分割数
+
+terrains:
+    # 階段型ピラミッド
+    pyramid_stairs_terrain:
+        steps: 5            # 段数

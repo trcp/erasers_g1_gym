@@ -12,9 +12,6 @@ __pycache__/
 
 # Genesis cache & temp
 .genesis/
-logs/
-checkpoints/
-outputs/
 
 # IDE
 .vscode/
