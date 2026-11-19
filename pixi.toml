@@ -5,6 +5,9 @@ name = "ngs_r1_gym"
 platforms = [{platform = "linux-64", cuda = "13"}]
 version = "0.1.0"
 
+[activation.env]
+PYTHONPATH = "."
+
 [tasks]
 
 [dependencies]

@@ -99,6 +99,7 @@ def _run_live_viewer(
     terrain_cfg: str | None,
     device: str,
     show_viewer: bool = True,
+    resume_path: Path | None = None,
 ) -> int:
     """学習タスクが生成する一時チェックポイントを監視し，1 体のみでリアルタイム推論可視化を行う．"""
     robot = UnitreeR1(
@@ -139,6 +140,11 @@ def _run_live_viewer(
             if hasattr(py_viewer, "set_caption"):
                 py_viewer.set_caption(f"Unitree R1 - {display_text}")
 
+    latest = _find_latest_checkpoint(watch_dir)
+    init_ckpt = latest[1] if latest is not None else resume_path
+    if init_ckpt is not None and init_ckpt.exists():
+        resolve_critic_obs_groups_from_checkpoint(init_ckpt, train_cfg, env.num_obs)
+
     runner = OnPolicyRunner(
         env=env,
         train_cfg=train_cfg,
@@ -147,14 +153,14 @@ def _run_live_viewer(
 
     loaded_step = -1
     policy = runner.get_inference_policy(device=str(env.device))
-    latest = _find_latest_checkpoint(watch_dir)
-    if latest is not None:
+    load_warned = False
+    if init_ckpt is not None and init_ckpt.exists():
         try:
-            runner.load(str(latest[1]))
+            runner.load(str(init_ckpt))
             policy = runner.get_inference_policy(device=str(env.device))
-            loaded_step = latest[0]
-        except Exception:
-            pass
+            loaded_step = latest[0] if latest is not None else 0
+        except Exception as exc:
+            print(f"[LiveViewer] Warning: failed to load initial checkpoint {init_ckpt}: {exc}", file=sys.stderr)
 
     _update_iteration_display(loaded_step)
     obs = env.get_observations()
@@ -172,8 +178,13 @@ def _run_live_viewer(
                         policy = runner.get_inference_policy(device=str(env.device))
                         loaded_step = candidate[0]
                         _update_iteration_display(loaded_step)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        if not load_warned:
+                            print(
+                                f"[LiveViewer] Warning: failed to reload checkpoint {candidate[1]}: {exc}",
+                                file=sys.stderr,
+                            )
+                            load_warned = True
 
             with torch.no_grad():
                 actions = policy(obs)
@@ -228,6 +239,11 @@ def main() -> int:
         train_cfg: dict[str, Any] = yaml.safe_load(stream)
 
     if args._live_viewer_watch_dir is not None:
+        viewer_resume_path: Path | None = None
+        if args.resume:
+            viewer_resume_path = Path(args.resume)
+            if not viewer_resume_path.is_absolute():
+                viewer_resume_path = project_root / viewer_resume_path
         return _run_live_viewer(
             watch_dir=Path(args._live_viewer_watch_dir),
             train_cfg=train_cfg,
@@ -236,6 +252,7 @@ def main() -> int:
             terrain_cfg=args.terrain,
             device=np_device,
             show_viewer=True,
+            resume_path=viewer_resume_path,
         )
 
     max_iterations = args.max_iterations if args.max_iterations is not None else int(train_cfg.get("max_iterations", 1500))
@@ -284,7 +301,8 @@ def main() -> int:
     if args.viewer:
         viewer_cmd = [
             sys.executable,
-            str(Path(__file__).resolve()),
+            "-m",
+            "tasks.train",
             "--_live_viewer_watch_dir",
             str(log_dir),
             "--train_cfg",
@@ -298,7 +316,15 @@ def main() -> int:
             viewer_cmd.extend(["--env_cfg", args.env_cfg])
         if args.terrain:
             viewer_cmd.extend(["--terrain", args.terrain])
-        viewer_proc = subprocess.Popen(viewer_cmd)
+        if resume_path is not None:
+            viewer_cmd.extend(["--resume", str(resume_path)])
+        viewer_env = os.environ.copy()
+        existing_py_path = viewer_env.get("PYTHONPATH", "")
+        if str(project_root) not in existing_py_path.split(os.pathsep):
+            viewer_env["PYTHONPATH"] = (
+                f"{project_root}{os.pathsep}{existing_py_path}" if existing_py_path else str(project_root)
+            )
+        viewer_proc = subprocess.Popen(viewer_cmd, cwd=str(project_root), env=viewer_env)
 
     # 学習ループの実行（終了時はライブビューアを確実に停止してゾンビプロセスを防止）
     try:
