@@ -29,26 +29,29 @@
    ```bash
    pixi run python -m tests.check_genesis -v
    ```
-   Genesis ビューアを表示するには，`-v` または `--viewer` を指定します．
+   Genesis ビューアを表示するには `-v` または `--viewer` を，動画を保存するには `-r` または `--record`（例：`pixi run python -m tests.check_genesis -r logs/tests_check_genesis.mp4`）を指定します．
    |`-v` オプションを付与したときの動作結果|
    |:---:|
    |<img width=50% src="https://i.imgur.com/sPw27AE.gif"/>|
 
 1. 地形検証は以下のコマンドで実施します．
-    ```bash
-    pixi run python -m tests.check_terrain
-    ```
-    >>> [!tip]
-    引数 `-t` または `--terrain` を用いて地形検証用コンフィグを相対パスで指定します．
-    >>>
+   ```bash
+   pixi run python -m tests.check_terrain -t config/terrain/stepping_stones_terrain.yaml
+   ```
+   >>> [!tip]
+   引数 `-t` または `--terrain` で地形検証用コンフィグを相対パスで指定します．`-r`（例：`-r logs/tests_check_terrain.mp4`）を指定するとヘッドレス録画を実行します．
+   >>>
 
 # 学習
 
-1. r1_walk タスクの学習を開始します．
+1. r1_walk タスクの学習を開始します（既定では `config/env/r1_walk.yaml` と `config/train/r1_ppo.yaml` を読み込み，PPO で 50,000 イテレーション学習します）．
    ```bash
-   pixi run python -m tasks.train
+   pixi run python -m tasks.train --max_iterations 50000
    ```
-   既定では `config/env/r1_walk.yaml` と `config/train/r1_ppo.yaml` を読み込み，PPO で学習します．
+   専用マシンで並列環境数を増やして本格学習を行う場合の実行例：
+   ```bash
+   pixi run python -m tasks.train --num_envs 8192 --max_iterations 50000
+   ```
    主なオプションは以下の通りです．
 
    |オプション|説明|既定値|
@@ -74,9 +77,9 @@
    pixi run python -m tasks.train --resume logs/checkpoints/model_latest.pt
    ```
 
-1. TensorBoad の起動
+1. TensorBoard の起動
    ```bash
-   pixi run tensorboard --logdir ./logs/...
+   pixi run tensorboard --logdir ./logs/r1_walk
    ```
 
 # 評価
@@ -117,7 +120,25 @@
    pixi run python -m tasks.eval --push --push_vel 0.35 --push_interval 3.0
    ```
 
-1. 評価結果として，速度追従誤差，追従率，ベース姿勢，足上げ高さ，転倒回数などの 12 項目が標準出力に表示されます．
+1. 学習後の定量・動画検証（7 シナリオ一式）は以下のコマンドリファレンスで実施します．
+   ```bash
+   # 1. ランダムコマンド（複数並列評価）
+   pixi run python -m tasks.eval --num_envs 16 --camera_env 0 -r logs/eval_random.mp4
+   # 2. 前進歩行
+   pixi run python -m tasks.eval --command 0.6 0.0 0.0 -r logs/eval_forward.mp4
+   # 3. 後退歩行
+   pixi run python -m tasks.eval --command -0.4 0.0 0.0 -r logs/eval_backward.mp4
+   # 4. 横歩き
+   pixi run python -m tasks.eval --command 0.0 0.25 0.0 -r logs/eval_lateral.mp4
+   # 5. その場旋回
+   pixi run python -m tasks.eval --command 0.0 0.0 0.5 -r logs/eval_turn.mp4
+   # 6. 静止保持
+   pixi run python -m tasks.eval --command 0.0 0.0 0.0 -r logs/eval_stand.mp4
+   # 7. 外乱プッシュ復帰
+   pixi run python -m tasks.eval --command 0.0 0.0 0.0 --push --push_vel 0.35 --push_interval 3.0 -r logs/eval_push_recovery.mp4
+   ```
+
+1. 評価結果として，目標／実測速度，並進・旋回 RMSE および追従率，骨盤および胴体姿勢（Pelvis / Torso RPY），関節誤差・腰および股ヨー平均角，足間距離，クリアランス，足裏傾き，ヨー角ドリフト，接地反力，平均水平速度，および転倒内訳（`fall_down` / `excess_tilt`）の 14 項目が標準出力に表示されます．
 
 1. ビューア表示（`-v`）または録画（`-r`）時には，ロボット周辺に以下のベクトルが矢印として描画されます．
    なお，矢印はカメラ対象として選択された環境（指定またはランダム抽選）のみを対象とし，`--no_vectors` で非表示にできます．

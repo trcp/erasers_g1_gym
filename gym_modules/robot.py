@@ -261,6 +261,7 @@ class UnitreeR1(VecEnv):
                     lookat=(self._spawn_pos[0], self._spawn_pos[1], self._spawn_pos[2] - 0.08),
                     fov=45,
                     GUI=False,
+                    debug=True,
                 )
             self._build_robot_entity(self._spawn_pos, self._spawn_quat)
         else:
@@ -459,14 +460,20 @@ class UnitreeR1(VecEnv):
                 fov=cam_fov,
                 GUI=False,
                 env_idx=self.camera_env_idx,
+                debug=True,
             )
 
         # ロボットエンティティの生成
         self._build_robot_entity()
 
-        # 並列 Scene のビルド
-        env_spacing = tuple(self.env_cfg.get("env_spacing", [2.5, 2.5]))
+        # 並列 Scene のビルド（Terrain 指定時は全環境で単一地形を共有するため env_spacing=(0, 0)）
+        if self._terrain is not None:
+            env_spacing = (0.0, 0.0)
+        else:
+            env_spacing = tuple(self.env_cfg.get("env_spacing", [2.5, 2.5]))
         self._scene.build(n_envs=self.num_envs, env_spacing=env_spacing)
+        if self._terrain is not None and self.num_envs > 1:
+            self._deduplicate_terrain_visual_nodes()
 
         # ロボット追従カメラの設定
         if self._camera is not None and bool(self.env_cfg.get("record_follow", True)):
@@ -474,6 +481,29 @@ class UnitreeR1(VecEnv):
 
         # 関節マッピングおよびゲイン・トルク上限・アクションスケール設定
         self.setup_dofs(device=self.device)
+
+    def _deduplicate_terrain_visual_nodes(self) -> None:
+        """並列環境ビルド時に複製された Terrain 視覚ノードの重複インスタンスを退避し単一描画に統一する．"""
+        visualizer = getattr(self._scene, "_visualizer", None)
+        ctx = getattr(visualizer, "_context", None) if visualizer is not None else None
+        if ctx is None or not hasattr(ctx, "rigid_nodes"):
+            return
+        for entity in getattr(self._scene, "entities", ()):
+            if not isinstance(getattr(entity, "main_morph", None), gs.morphs.Terrain):
+                continue
+            for geom in getattr(entity, "vgeoms", ()):
+                node = ctx.rigid_nodes.get(geom.uid)
+                if node is None or not getattr(node, "mesh", None) or not node.mesh.primitives:
+                    continue
+                poses = getattr(node.mesh.primitives[0], "poses", None)
+                if poses is not None and len(poses) > 1:
+                    dedup_poses = np.array(poses, copy=True)
+                    dedup_poses[1:, :3, :3] = 0.0
+                    dedup_poses[1:, :3, 3] = np.array([0.0, 0.0, -1000.0], dtype=dedup_poses.dtype)
+                    node.mesh.primitives[0].poses = dedup_poses
+                    if hasattr(ctx, "jit") and ctx.jit is not None:
+                        models = np.ascontiguousarray(dedup_poses.transpose((0, 2, 1)))
+                        ctx.jit.update_buffer(node, "model", models)
 
     def _init_buffers(self) -> None:
         """GPU テンソルバッファを初期化する．"""
@@ -1213,10 +1243,15 @@ class UnitreeR1(VecEnv):
         # エピソード開始時のドメインランダマイゼーション適用
         self._apply_domain_randomization()
 
-        # 初期スポーン位置の設定（MJCF 既定値 0.735 m に自動追従）
+        # 初期スポーン位置の設定（MJCF 既定値 0.735 m に自動追従．地形指定時はタイルもランダム化）
         spawn_z = float(self._spawn_pos[2])
         if self._terrain is not None:
-            spawn_positions = self._terrain.sample_spawn_positions(num_envs=n, z_offset=spawn_z, device=self.device)
+            spawn_positions = self._terrain.sample_spawn_positions(
+                num_envs=n,
+                z_offset=spawn_z,
+                randomize_tiles=True,
+                device=self.device,
+            )
         else:
             spawn_positions = (
                 torch.tensor([self._spawn_pos[0], self._spawn_pos[1], spawn_z], device=self.device, dtype=torch.float32)

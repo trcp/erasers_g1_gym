@@ -623,11 +623,12 @@ class TerrainGenerator:
         z_offset: float = 0.0,
         max_xy_offset: float | None = None,
         flat_only: bool = False,
+        randomize_tiles: bool = False,
         device: str | torch.device | None = None,
     ) -> np.ndarray | torch.Tensor:
         """並列環境向けの 3 次元スポーン座標 (x, y, z) をサンプリングする．
 
-        各環境に対してタイルを均等に割り当て，タイル中心から指定オフセット範囲内の
+        各環境に対してタイルを割り当て，タイル中心から指定オフセット範囲内の
         ランダム座標 (x, y) と，その地点の実効地表高さ z + z_offset を算出する．
 
         Parameters
@@ -641,6 +642,9 @@ class TerrainGenerator:
             安全領域の半分に自動設定する．0.0 指定時はタイル中心座標を使用する．
         flat_only : bool, optional
             平坦タイルのみを対象とするかどうか．既定値は False．
+        randomize_tiles : bool, optional
+            環境ごとの割り当てタイルを層化ランダム順列で抽選するかどうか（ドメインランダマイゼーション向け）．
+            False の場合は環境インデックス順の剰余で割り当てる．既定値は False．
         device : str or torch.device, optional
             結果を torch.Tensor として返す場合の配置先デバイス．None の場合は np.ndarray を返す．
 
@@ -660,8 +664,15 @@ class TerrainGenerator:
         centers = self.get_tile_centers(z_offset=0.0, flat_only=flat_only)
         k = len(centers)
 
-        # 環境ごとにタイルを均等に割り当て
-        tile_indices = np.arange(num_envs) % k
+        # 環境ごとのタイル割り当て（randomize_tiles=True 時は層化ランダム順列で偏りを排除）
+        if randomize_tiles:
+            if num_envs <= k:
+                tile_indices = self._rng.choice(k, size=num_envs, replace=False)
+            else:
+                repeats = math.ceil(num_envs / k)
+                tile_indices = np.concatenate([self._rng.permutation(k) for _ in range(repeats)])[:num_envs]
+        else:
+            tile_indices = np.arange(num_envs) % k
 
         selected_xy = centers[tile_indices, :2].copy()
 
