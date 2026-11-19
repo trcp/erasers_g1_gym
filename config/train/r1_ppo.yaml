@@ -37,7 +37,7 @@ critic:
 
 obs_groups:
   actor: ["policy"]
-  critic: ["policy"]
+  critic: ["policy", "privileged"]
 
 num_steps_per_env: 24
 max_iterations: 50000

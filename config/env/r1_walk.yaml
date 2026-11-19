@@ -67,6 +67,16 @@ domain_rand:
   push_interval_s: 6.0
   max_push_vel_xy: 0.35
   push_recovery_duration_s: 1.8
+  randomize_init_pose: true
+  init_roll_pitch_range: 0.05
+  init_yaw_range: 3.14159
+  init_dof_pos_noise: 0.05
+  add_noise: true
+
+# カリキュラム学習設定（指定イテレーション到達後に目標速度範囲を段階拡張）
+curriculum:
+  enable_velocity_curriculum: true
+  upgrade_iteration: 3000
 
 # 報酬ウェイト設定（Unitree-R1-Flat 準拠．実装側で全項に dt=0.02 を乗算し PPO スケールを安定化）
 rewards:

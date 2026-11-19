@@ -50,7 +50,7 @@ def r1_symmetry_augmentation(
     env : Any
         UnitreeR1 環境インスタンス．
     obs : TensorDict or None
-        観測バッチ（``{"policy": [B, history_len * single_obs_dim]}``）．
+        観測バッチ（``{"policy": [B, history_len * single_obs_dim]}``，任意で ``"privileged": [B, 200]`` を含む）．
     actions : torch.Tensor or None
         アクションバッチ（``[B, num_actions]``）．
 
@@ -98,8 +98,25 @@ def r1_symmetry_augmentation(
         ][..., clock_perm]
 
         mirrored_policy = mirrored_frames.reshape(batch_size, -1)
+        obs_dict: dict[str, torch.Tensor] = {
+            "policy": torch.cat([policy_obs, mirrored_policy], dim=0),
+        }
+        if "privileged" in obs.keys():
+            priv = obs["privileged"]
+            p_dev = priv.device
+            p_dtype = priv.dtype
+            force_signs = lin_signs.to(device=p_dev, dtype=p_dtype)
+            mirrored_priv = torch.empty_like(priv)
+            mirrored_priv[:, 0:187] = priv[:, 0:187].view(batch_size, 17, 11).flip(-1).reshape(batch_size, 187)
+            mirrored_priv[:, 187:190] = priv[:, 187:190] * force_signs
+            mirrored_priv[:, 190:193] = priv[:, 190:193] * ang_signs.to(device=p_dev, dtype=p_dtype)
+            mirrored_priv[:, 193:196] = priv[:, 196:199] * force_signs
+            mirrored_priv[:, 196:199] = priv[:, 193:196] * force_signs
+            mirrored_priv[:, 199:200] = priv[:, 199:200]
+            obs_dict["privileged"] = torch.cat([priv, mirrored_priv], dim=0)
+
         obs_aug = TensorDict(
-            {"policy": torch.cat([policy_obs, mirrored_policy], dim=0)},
+            obs_dict,
             batch_size=[batch_size * 2],
         )
 
@@ -152,6 +169,22 @@ def quat_to_rpy(q: torch.Tensor) -> torch.Tensor:
     pitch = torch.asin(-torch.clamp(r31, -0.999999, 0.999999))
     yaw = torch.atan2(r21, r11)
     return torch.stack([roll, pitch, yaw], dim=-1)
+
+
+def rpy_to_quat(rpy: torch.Tensor) -> torch.Tensor:
+    """ロール，ピッチ，ヨー角 [rad]（extrinsic XYZ）をクォータニオン (w, x, y, z) に変換する．"""
+    half = 0.5 * rpy
+    cr = torch.cos(half[..., 0])
+    sr = torch.sin(half[..., 0])
+    cp = torch.cos(half[..., 1])
+    sp = torch.sin(half[..., 1])
+    cy = torch.cos(half[..., 2])
+    sy = torch.sin(half[..., 2])
+    w = cr * cp * cy + sr * sp * sy
+    x = sr * cp * cy - cr * sp * sy
+    y = cr * sp * cy + sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    return torch.stack([w, x, y, z], dim=-1)
 
 
 class UnitreeR1(VecEnv):
@@ -288,6 +321,7 @@ class UnitreeR1(VecEnv):
             self.num_actions = len(self._joint_names) if self._joint_names else 24
             self.single_obs_dim = 16 + 3 * self.num_actions
             self.num_obs = self.single_obs_dim * self.history_len
+            self.num_privileged_obs = 200
 
             self.reward_weights = self.env_cfg.get("rewards", {})
             self.term_cfg = self.env_cfg.get("termination", {})
@@ -308,6 +342,15 @@ class UnitreeR1(VecEnv):
             self.push_interval_steps = max(1, round(self.push_interval_s / self.dt))
             self.max_push_vel_xy = float(self.domain_rand_cfg.get("max_push_vel_xy", 0.35))
             self.push_recovery_duration = float(self.domain_rand_cfg.get("push_recovery_duration_s", 1.8))
+            self.randomize_init_pose = bool(self.domain_rand_cfg.get("randomize_init_pose", True))
+            self.init_roll_pitch_range = float(self.domain_rand_cfg.get("init_roll_pitch_range", 0.05))
+            self.init_yaw_range = float(self.domain_rand_cfg.get("init_yaw_range", 3.14159))
+            self.init_dof_pos_noise = float(self.domain_rand_cfg.get("init_dof_pos_noise", 0.05))
+            self.add_noise = bool(self.domain_rand_cfg.get("add_noise", True))
+
+            curriculum_cfg = self.env_cfg.get("curriculum", {})
+            self.enable_velocity_curriculum = bool(curriculum_cfg.get("enable_velocity_curriculum", True))
+            self.vel_curriculum_iter = int(curriculum_cfg.get("upgrade_iteration", 3000))
 
             gait_cfg = self.env_cfg.get("gait", {})
             self.gait_period = float(gait_cfg.get("period", 0.6))
@@ -547,6 +590,13 @@ class UnitreeR1(VecEnv):
         self.obs_history_buf = torch.zeros(
             self.num_envs, self.history_len, self.single_obs_dim, device=self.device, dtype=torch.float32
         )
+        self._current_friction = torch.ones(self.num_envs, 1, device=self.device, dtype=torch.float32)
+
+        # height_scan 用ローカル座標グリッド（X: 17点 [-0.8, 0.8], Y: 11点 [-0.5, 0.5]）をキャッシュ
+        hs_x = torch.linspace(-0.8, 0.8, 17, device=self.device, dtype=torch.float32)
+        hs_y = torch.linspace(-0.5, 0.5, 11, device=self.device, dtype=torch.float32)
+        grid_x, grid_y = torch.meshgrid(hs_x, hs_y, indexing="ij")
+        self._height_scan_offsets = torch.stack([grid_x, grid_y], dim=-1).reshape(-1, 2)
 
         self.rew_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.reset_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
@@ -841,6 +891,7 @@ class UnitreeR1(VecEnv):
             sampled_mu = float(low_f + torch.rand(1, device=self.device).item() * (high_f - low_f))
             try:
                 self._entity.set_friction(sampled_mu)
+                self._current_friction.fill_(sampled_mu)
             except Exception:
                 pass
 
@@ -1072,8 +1123,14 @@ class UnitreeR1(VecEnv):
     # =========================================================================
 
     def get_observations(self) -> TensorDict:
-        """現在の観測履歴を格納した TensorDict を返す．"""
-        return TensorDict({"policy": self.obs_history_buf.view(self.num_envs, -1)}, batch_size=[self.num_envs])
+        """現在の観測履歴および特権観測を格納した TensorDict を返す．"""
+        return TensorDict(
+            {
+                "policy": self.obs_history_buf.view(self.num_envs, -1),
+                "privileged": self._compute_privileged_obs(),
+            },
+            batch_size=[self.num_envs],
+        )
 
     def step(
         self, actions: torch.Tensor
@@ -1260,22 +1317,45 @@ class UnitreeR1(VecEnv):
             )
         self.set_pos(spawn_positions, envs_idx=env_ids)
 
-        default_quat = (
-            torch.tensor(self._spawn_quat, device=self.device, dtype=torch.float32).unsqueeze(0).repeat(n, 1)
-        )
-        self.set_quat(default_quat, envs_idx=env_ids)
-
-        # ノミナル初期姿勢（qpos）の適用と速度ゼロ化
-        self.set_default_posture(envs_idx=env_ids, zero_velocity=True)
+        if self.enable_push and self.randomize_init_pose:
+            roll = (torch.rand(n, device=self.device, dtype=torch.float32) * 2.0 - 1.0) * self.init_roll_pitch_range
+            pitch = (torch.rand(n, device=self.device, dtype=torch.float32) * 2.0 - 1.0) * self.init_roll_pitch_range
+            yaw = (torch.rand(n, device=self.device, dtype=torch.float32) * 2.0 - 1.0) * self.init_yaw_range
+            init_quat = rpy_to_quat(torch.stack([roll, pitch, yaw], dim=-1))
+            init_dof_pos = self.default_dof_pos.unsqueeze(0).repeat(n, 1)
+            if self.init_dof_pos_noise > 0.0:
+                dof_noise = (torch.rand_like(init_dof_pos) * 2.0 - 1.0) * self.init_dof_pos_noise
+                init_dof_pos = init_dof_pos + dof_noise
+                if self._dof_lower_limits is not None and self._dof_upper_limits is not None:
+                    init_dof_pos = torch.clamp(
+                        init_dof_pos,
+                        min=self._dof_lower_limits.unsqueeze(0),
+                        max=self._dof_upper_limits.unsqueeze(0),
+                    )
+            self.set_quat(init_quat, envs_idx=env_ids)
+            self._entity.set_dofs_position(
+                init_dof_pos,
+                dofs_idx_local=self._motor_dofs,
+                envs_idx=env_ids,
+            )
+            self._entity.zero_all_dofs_velocity(envs_idx=env_ids)
+        else:
+            init_quat = (
+                torch.tensor(self._spawn_quat, device=self.device, dtype=torch.float32).unsqueeze(0).repeat(n, 1)
+            )
+            init_dof_pos = self.default_dof_pos.unsqueeze(0).repeat(n, 1)
+            self.set_quat(init_quat, envs_idx=env_ids)
+            # ノミナル初期姿勢（qpos）の適用と速度ゼロ化
+            self.set_default_posture(envs_idx=env_ids, zero_velocity=True)
 
         # 状態バッファの完全同期（観測履歴への転倒状態混入を根絶）
         self.base_pos[env_ids] = spawn_positions
-        self.base_quat[env_ids] = default_quat
+        self.base_quat[env_ids] = init_quat
         self.base_lin_vel[env_ids] = 0.0
         self.base_ang_vel[env_ids] = 0.0
-        self.torso_quat[env_ids] = default_quat
+        self.torso_quat[env_ids] = init_quat
         self.torso_ang_vel[env_ids] = 0.0
-        self.dof_pos[env_ids] = self.default_dof_pos
+        self.dof_pos[env_ids] = init_dof_pos
         self.dof_vel[env_ids] = 0.0
         self.last_dof_vel[env_ids] = 0.0
         self.dof_torques[env_ids] = 0.0
@@ -1289,7 +1369,7 @@ class UnitreeR1(VecEnv):
         self.feet_pos[env_ids, 1, 0] = spawn_positions[:, 0] - 0.0017
         self.feet_pos[env_ids, 1, 1] = spawn_positions[:, 1] - half_foot_y
         self.feet_pos[env_ids, 1, 2] = foot_z
-        self.feet_quat[env_ids] = default_quat.unsqueeze(1)
+        self.feet_quat[env_ids] = init_quat.unsqueeze(1)
         self.feet_vel[env_ids] = 0.0
         self.feet_ang_vel[env_ids] = 0.0
         self.feet_contact_forces[env_ids] = 0.0
@@ -1359,6 +1439,10 @@ class UnitreeR1(VecEnv):
         min_x, max_x = self.command_ranges["lin_vel_x"]
         min_y, max_y = self.command_ranges["lin_vel_y"]
         min_w, max_w = self.command_ranges["ang_vel_yaw"]
+
+        if self.enable_velocity_curriculum and self.common_step_counter >= self.vel_curriculum_iter * 24:
+            min_x, max_x = -0.8, 1.5
+            min_y, max_y = -0.5, 0.5
 
         vx = torch.zeros(n, device=self.device, dtype=torch.float32)
         vy = torch.zeros(n, device=self.device, dtype=torch.float32)
@@ -1437,20 +1521,69 @@ class UnitreeR1(VecEnv):
         )
         clock = torch.cat([sin_l, cos_l, sin_r, cos_r], dim=-1)
 
+        ang_scale = float(self.obs_scales.get("ang_vel", 0.25))
+        lin_scale = float(self.obs_scales.get("lin_vel", 2.0))
+        dof_pos_scale = float(self.obs_scales.get("dof_pos", 1.0))
+        dof_vel_scale = float(self.obs_scales.get("dof_vel", 0.05))
+
+        ang_vel_scaled = base_ang_vel_local * ang_scale
+        lin_vel_scaled = base_lin_vel_local * lin_scale
+        dof_pos_scaled = dof_pos_err * dof_pos_scale
+        dof_vel_scaled = self.dof_vel * dof_vel_scale
+
+        # 学習時（enable_push=True かつ add_noise=True）のみ Actor 観測に一様ノイズを重畳
+        if self.enable_push and self.add_noise:
+            projected_gravity = projected_gravity + (torch.rand_like(projected_gravity) * 2.0 - 1.0) * 0.02
+            ang_vel_scaled = ang_vel_scaled + (torch.rand_like(ang_vel_scaled) * 2.0 - 1.0) * (0.08 * ang_scale)
+            dof_pos_scaled = dof_pos_scaled + (torch.rand_like(dof_pos_scaled) * 2.0 - 1.0) * (0.01 * dof_pos_scale)
+            dof_vel_scaled = dof_vel_scaled + (torch.rand_like(dof_vel_scaled) * 2.0 - 1.0) * (0.3 * dof_vel_scale)
+
         obs = torch.cat(
             [
                 self.commands * float(self.obs_scales.get("commands", 1.0)),
                 projected_gravity,
-                base_ang_vel_local * float(self.obs_scales.get("ang_vel", 0.25)),
-                base_lin_vel_local * float(self.obs_scales.get("lin_vel", 2.0)),
-                dof_pos_err * float(self.obs_scales.get("dof_pos", 1.0)),
-                self.dof_vel * float(self.obs_scales.get("dof_vel", 0.05)),
+                ang_vel_scaled,
+                lin_vel_scaled,
+                dof_pos_scaled,
+                dof_vel_scaled,
                 self.actions,
                 clock,
             ],
             dim=-1,
         )
         return obs
+
+    def _compute_height_scan(self) -> torch.Tensor:
+        """ロボットの現在位置・ヨー角基準で局所周辺グリッド（17×11）の相対地形高さを計算する．"""
+        yaw = quat_to_rpy(self.base_quat)[:, 2]
+        cos_y = torch.cos(yaw).unsqueeze(1)
+        sin_y = torch.sin(yaw).unsqueeze(1)
+        dx = self._height_scan_offsets[:, 0].unsqueeze(0)
+        dy = self._height_scan_offsets[:, 1].unsqueeze(0)
+        world_x = self.base_pos[:, 0:1] + cos_y * dx - sin_y * dy
+        world_y = self.base_pos[:, 1:2] + sin_y * dx + cos_y * dy
+        world_xy = torch.stack([world_x, world_y], dim=-1)
+        if self._terrain is not None:
+            terrain_z = self._terrain.get_heights(world_xy)
+        else:
+            terrain_z = torch.zeros((self.num_envs, 187), device=self.device, dtype=torch.float32)
+        return torch.clamp((self.base_pos[:, 2:3] - self.nominal_base_height) - terrain_z, -1.0, 1.0)
+
+    def _compute_privileged_obs(self) -> torch.Tensor:
+        """Critic 向けの特権観測テンソル（200 次元，無雑音）を計算する．"""
+        height_scan = self._compute_height_scan()
+        base_lin_vel_local = quat_rotate_inverse(self.base_quat, self.base_lin_vel)
+        base_ang_vel_local = quat_rotate_inverse(self.base_quat, self.base_ang_vel)
+        return torch.cat(
+            [
+                height_scan,
+                base_lin_vel_local * 2.0,
+                base_ang_vel_local * 0.25,
+                self.feet_contact_forces.reshape(self.num_envs, 6) / 300.0,
+                self._current_friction,
+            ],
+            dim=-1,
+        )
 
     def _update_observations(self) -> None:
         """最新の観測を履歴バッファにプッシュする．"""

@@ -24,6 +24,48 @@ LIVE_VIEWER_NUM_ENVS = 1
 _CKPT_PATTERN = re.compile(r"^model_(\d+|final)\.pt$")
 
 
+def resolve_critic_obs_groups_from_checkpoint(
+    checkpoint_path: Path,
+    train_cfg: dict[str, Any],
+    policy_obs_dim: int,
+) -> None:
+    """チェックポイント内の Critic 入力次元を確認し，旧形式モデルと後方互換となるよう obs_groups.critic を自動調整する．"""
+    ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict):
+        return
+
+    in_features: int | None = None
+    critic_sd = ckpt.get("critic_state_dict")
+    if isinstance(critic_sd, dict):
+        first_weight = critic_sd.get("mlp.0.weight")
+        if first_weight is not None and hasattr(first_weight, "shape") and len(first_weight.shape) >= 2:
+            in_features = int(first_weight.shape[1])
+        else:
+            for norm_key in ("obs_normalizer._mean", "obs_normalizer._std", "obs_normalizer._var"):
+                norm_t = critic_sd.get(norm_key)
+                if norm_t is not None and hasattr(norm_t, "shape"):
+                    in_features = int(norm_t.shape[-1])
+                    break
+            if in_features is None:
+                for key, val in critic_sd.items():
+                    if key.endswith(".0.weight") and hasattr(val, "shape") and len(val.shape) >= 2:
+                        in_features = int(val.shape[1])
+                        break
+
+    if in_features is None:
+        model_sd = ckpt.get("model_state_dict")
+        if isinstance(model_sd, dict):
+            for key in ("critic.0.weight", "critic_mlp.0.weight"):
+                val = model_sd.get(key)
+                if val is not None and hasattr(val, "shape") and len(val.shape) >= 2:
+                    in_features = int(val.shape[1])
+                    break
+
+    if in_features == policy_obs_dim:
+        obs_groups = train_cfg.setdefault("obs_groups", {})
+        obs_groups["critic"] = ["policy"]
+
+
 def _find_latest_checkpoint(watch_dir: Path) -> tuple[int, Path] | None:
     """指定ログディレクトリ内の最新チェックポイント (iteration, path) を返す．"""
     if not watch_dir.exists():
@@ -220,6 +262,13 @@ def main() -> int:
     # robot.env プロパティ経由で rsl_rl 互換の VecEnv を取得
     env = robot.env
 
+    resume_path: Path | None = None
+    if args.resume:
+        resume_path = Path(args.resume)
+        if not resume_path.is_absolute():
+            resume_path = project_root / resume_path
+        resolve_critic_obs_groups_from_checkpoint(resume_path, train_cfg, env.num_obs)
+
     # OnPolicyRunner の初期化
     runner = OnPolicyRunner(
         env=env,
@@ -228,10 +277,7 @@ def main() -> int:
         device=str(env.device),
     )
 
-    if args.resume:
-        resume_path = Path(args.resume)
-        if not resume_path.is_absolute():
-            resume_path = project_root / resume_path
+    if resume_path is not None:
         runner.load(str(resume_path))
 
     viewer_proc: subprocess.Popen[bytes] | None = None

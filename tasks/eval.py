@@ -14,6 +14,7 @@ import yaml
 from rsl_rl.runners import OnPolicyRunner
 
 from gym_modules.robot import UnitreeR1, quat_rotate_inverse, quat_to_rpy
+from tasks.train import resolve_critic_obs_groups_from_checkpoint
 
 
 def main() -> int:
@@ -128,6 +129,9 @@ def main() -> int:
             out_video_path = project_root / out_video_path
         fps = round(1.0 / robot.dt)
         robot.start_recording(out_video_path, fps=fps)
+
+    # 旧形式（対称観測）チェックポイント読み込み時の後方互換 obs_groups 調整
+    resolve_critic_obs_groups_from_checkpoint(checkpoint_path, train_cfg, env.num_obs)
 
     # Runner の構築とモデルのロード
     runner = OnPolicyRunner(
