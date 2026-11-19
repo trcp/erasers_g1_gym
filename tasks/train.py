@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Unitree R1 の強化学習（PPO）トレーニングエントリポイント．"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import torch
+import yaml
+from rsl_rl.runners import OnPolicyRunner
+
+from gym_modules.robot import UnitreeR1
+
+LIVE_VIEWER_NUM_ENVS = 1
+_CKPT_PATTERN = re.compile(r"^model_(\d+|final)\.pt$")
+
+
+def _find_latest_checkpoint(watch_dir: Path) -> tuple[int, Path] | None:
+    """指定ログディレクトリ内の最新チェックポイント (iteration, path) を返す．"""
+    if not watch_dir.exists():
+        return None
+    now = time.time()
+    candidates: list[tuple[int, Path]] = []
+    for path in watch_dir.glob("model_*.pt"):
+        match = _CKPT_PATTERN.match(path.name)
+        if not match:
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_size == 0 or (now - stat.st_mtime) < 0.25:
+            continue
+        tag = match.group(1)
+        step_id = 10**9 if tag == "final" else int(tag)
+        candidates.append((step_id, path))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1]
+
+
+def _run_live_viewer(
+    watch_dir: Path,
+    train_cfg: dict[str, Any],
+    robot_cfg: str | None,
+    env_cfg: str | None,
+    terrain_cfg: str | None,
+    device: str,
+    show_viewer: bool = True,
+) -> int:
+    """学習タスクが生成する一時チェックポイントを監視し，1 体のみでリアルタイム推論可視化を行う．"""
+    robot = UnitreeR1(
+        config=robot_cfg,
+        env_cfg=env_cfg,
+        terrain_cfg=terrain_cfg,
+        num_envs=LIVE_VIEWER_NUM_ENVS,
+        device=device,
+        show_viewer=show_viewer,
+        record=False,
+    )
+    robot.enable_push = False
+    robot.enable_debug_vectors = show_viewer
+    env = robot.env
+
+    viewer = getattr(robot._scene, "viewer", None)
+    if viewer is not None and hasattr(viewer, "set_camera_pose"):
+        viewer.set_camera_pose(pos=(2.4, -2.4, 1.4), lookat=(0.0, 0.0, 0.72))
+
+    def _viewer_alive() -> bool:
+        if viewer is not None and hasattr(viewer, "is_alive"):
+            return bool(viewer.is_alive())
+        return True
+
+    def _update_iteration_display(step_val: int) -> None:
+        if viewer is None:
+            return
+        if step_val < 0:
+            display_text = "Iteration: 0"
+        elif step_val >= 10**8:
+            display_text = "Iteration: Final"
+        else:
+            display_text = f"Iteration: {step_val}"
+        py_viewer = getattr(viewer, "_pyrender_viewer", None)
+        if py_viewer is not None:
+            if hasattr(py_viewer, "set_message_text"):
+                py_viewer.set_message_text(display_text)
+            if hasattr(py_viewer, "set_caption"):
+                py_viewer.set_caption(f"Unitree R1 - {display_text}")
+
+    runner = OnPolicyRunner(
+        env=env,
+        train_cfg=train_cfg,
+        device=str(env.device),
+    )
+
+    loaded_step = -1
+    policy = runner.get_inference_policy(device=str(env.device))
+    latest = _find_latest_checkpoint(watch_dir)
+    if latest is not None:
+        try:
+            runner.load(str(latest[1]))
+            policy = runner.get_inference_policy(device=str(env.device))
+            loaded_step = latest[0]
+        except Exception:
+            pass
+
+    _update_iteration_display(loaded_step)
+    obs = env.get_observations()
+    step_count = 0
+
+    try:
+        while _viewer_alive():
+            step_start = time.perf_counter()
+            if step_count % 15 == 0:
+                _update_iteration_display(loaded_step)
+                candidate = _find_latest_checkpoint(watch_dir)
+                if candidate is not None and candidate[0] > loaded_step:
+                    try:
+                        runner.load(str(candidate[1]))
+                        policy = runner.get_inference_policy(device=str(env.device))
+                        loaded_step = candidate[0]
+                        _update_iteration_display(loaded_step)
+                    except Exception:
+                        pass
+
+            with torch.no_grad():
+                actions = policy(obs)
+            obs, _, _, _ = env.step(actions)
+            step_count += 1
+
+            elapsed = time.perf_counter() - step_start
+            remain = robot.dt - elapsed
+            if remain > 0.0:
+                time.sleep(remain)
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    return 0
+
+
+def main() -> int:
+    """PPO による Unitree R1 歩行強化学習トレーニングを実行する．
+
+    Returns
+    -------
+    int
+        終了コード（正常終了時は 0）．
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--num_envs", type=int, default=None, help="並列環境数（省略時はコンフィグ値を使用）")
+    parser.add_argument("--max_iterations", type=int, default=None, help="最大学習イテレーション数（省略時はコンフィグ値を使用）")
+    parser.add_argument(
+        "-v",
+        "--viewer",
+        action="store_true",
+        help="生成された一時チェックポイントを 1 体のみリアルタイムで Genesis ビューア再生する",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="乱数シード")
+    parser.add_argument("--device", type=str, default="cuda:0", help="実行デバイス（例: cuda:0，cpu）")
+    parser.add_argument("--terrain", type=str, default=None, help="地形検証用 YAML 設定パス")
+    parser.add_argument("--env_cfg", type=str, default=None, help="環境設定 YAML パス")
+    parser.add_argument("--train_cfg", type=str, default=None, help="学習設定 YAML パス")
+    parser.add_argument("--robot_cfg", type=str, default=None, help="ロボット設定 YAML パス")
+    parser.add_argument("--resume", type=str, default=None, help="再開用モデルチェックポイントパス")
+    parser.add_argument("--_live_viewer_watch_dir", type=str, default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    # 乱数シードの設定
+    torch.manual_seed(args.seed)
+    np_device = args.device if torch.cuda.is_available() else "cpu"
+
+    project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+
+    # 学習設定 YAML の読み込み
+    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / "r1_ppo.yaml"
+    with train_cfg_path.open(encoding="utf-8") as stream:
+        train_cfg: dict[str, Any] = yaml.safe_load(stream)
+
+    if args._live_viewer_watch_dir is not None:
+        return _run_live_viewer(
+            watch_dir=Path(args._live_viewer_watch_dir),
+            train_cfg=train_cfg,
+            robot_cfg=args.robot_cfg,
+            env_cfg=args.env_cfg,
+            terrain_cfg=args.terrain,
+            device=np_device,
+            show_viewer=True,
+        )
+
+    max_iterations = args.max_iterations if args.max_iterations is not None else int(train_cfg.get("max_iterations", 1500))
+
+    # ログ出力ディレクトリの準備
+    timestamp = datetime.now().astimezone().strftime("%Y-%m-%d_%H-%M-%S")
+    experiment_name = train_cfg.get("experiment_name", "r1_walk")
+    log_dir = project_root / "logs" / experiment_name / timestamp
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    checkpoint_dir = project_root / "logs" / "checkpoints"
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    # 学習側は常にヘッドレス高速実行し，-v 指定時のみ 1 体ライブビューア・サブプロセスを起動
+    robot = UnitreeR1(
+        config=args.robot_cfg,
+        env_cfg=args.env_cfg,
+        terrain_cfg=args.terrain,
+        num_envs=args.num_envs,
+        device=np_device,
+        show_viewer=False,
+    )
+
+    # robot.env プロパティ経由で rsl_rl 互換の VecEnv を取得
+    env = robot.env
+
+    # OnPolicyRunner の初期化
+    runner = OnPolicyRunner(
+        env=env,
+        train_cfg=train_cfg,
+        log_dir=str(log_dir),
+        device=str(env.device),
+    )
+
+    if args.resume:
+        resume_path = Path(args.resume)
+        if not resume_path.is_absolute():
+            resume_path = project_root / resume_path
+        runner.load(str(resume_path))
+
+    viewer_proc: subprocess.Popen[bytes] | None = None
+    if args.viewer:
+        viewer_cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--_live_viewer_watch_dir",
+            str(log_dir),
+            "--train_cfg",
+            str(train_cfg_path),
+            "--device",
+            np_device,
+        ]
+        if args.robot_cfg:
+            viewer_cmd.extend(["--robot_cfg", args.robot_cfg])
+        if args.env_cfg:
+            viewer_cmd.extend(["--env_cfg", args.env_cfg])
+        if args.terrain:
+            viewer_cmd.extend(["--terrain", args.terrain])
+        viewer_proc = subprocess.Popen(viewer_cmd)
+
+    # 学習ループの実行（終了時はライブビューアを確実に停止してゾンビプロセスを防止）
+    try:
+        runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
+
+        # 最終モデルおよび最新モデルの保存
+        final_model_path = log_dir / "model_final.pt"
+        runner.save(str(final_model_path))
+
+        latest_model_path = checkpoint_dir / "model_latest.pt"
+        shutil.copyfile(final_model_path, latest_model_path)
+    finally:
+        if viewer_proc is not None and viewer_proc.poll() is None:
+            viewer_proc.terminate()
+            try:
+                viewer_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                viewer_proc.kill()
+                viewer_proc.wait()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

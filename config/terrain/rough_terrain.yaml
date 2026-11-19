@@ -1,12 +1,12 @@
 # グリッド設定
-grid_size: [30, 30] # 生成されるグリッドのマス数
+grid_size: [5, 5] # 生成されるグリッドのマス数
 cell_size: 10.0     # １セルあたりの大きさ（m）
 
 # 一般設定
 max_height: 0.5     # 生成される地形の最大高度（m）
-flat_late: 0.5      # Plane 下に配置する平坦タイルの割合（%），0.5 は 0.5%
+flat_late: 0.5      # Plane 下に配置する平坦タイルの割合（0～1），0.5 は 50%
 edge_blend_cells: 3 # Plane 地形への接続距離（セル数）
-resolution: 32      # 最終高さ配列の1タイル各軸の分割数
+resolution: 50      # 最終高さ配列の1タイル各軸の分割数
 
 terrains:
     # 階段型ピラミッド
@@ -47,6 +47,7 @@ terrains:
         min_height: 0.005   # 石の最小高度（m）
         max_height: 0.05    # 石の最大高度（m）
         height_step: 0.005  # 石の変異幅（m）
+        randamize: false    # 石のランダム配置フラグ
     
     # ノイズ地形
     fractal_terrain:

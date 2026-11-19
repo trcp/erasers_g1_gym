@@ -1,0 +1,1586 @@
+"""Unitree R1 ヒューマノイドロボットの強化学習・シミュレーション向け統合 API．"""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+import random
+from typing import Any
+
+import genesis as gs
+import numpy as np
+import torch
+import yaml
+from rsl_rl.env import VecEnv
+from tensordict import TensorDict
+
+from gym_modules.env.terrain import TerrainGenerator
+from gym_modules.file_path_solver import mjcf_path_solver, urdf_path_solver
+
+# Unitree R1 24 関節 MJCF 順序に基づく XZ 平面（左右反転）置換インデックスと符号反転係数
+# 順序: [L_leg(6), R_leg(6), waist_roll(1), waist_yaw(1), L_arm(5), R_arm(5)]
+_R1_24_MIRROR_PERM: tuple[int, ...] = (
+    6, 7, 8, 9, 10, 11,
+    0, 1, 2, 3, 4, 5,
+    12, 13,
+    19, 20, 21, 22, 23,
+    14, 15, 16, 17, 18,
+)
+_R1_24_MIRROR_SIGNS: tuple[float, ...] = (
+    1.0, -1.0, -1.0, 1.0, 1.0, -1.0,
+    1.0, -1.0, -1.0, 1.0, 1.0, -1.0,
+    -1.0, -1.0,
+    1.0, -1.0, -1.0, 1.0, -1.0,
+    1.0, -1.0, -1.0, 1.0, -1.0,
+)
+_CLOCK_MIRROR_PERM: tuple[int, ...] = (2, 3, 0, 1)
+
+
+def r1_symmetry_augmentation(
+    env: Any,
+    obs: TensorDict | None,
+    actions: torch.Tensor | None,
+) -> tuple[TensorDict | None, torch.Tensor | None]:
+    """
+    rsl_rl Symmetry 拡張向けの XZ 平面左右対称データ拡張・ミラー損失関数．
+
+    Parameters
+    ----------
+    env : Any
+        UnitreeR1 環境インスタンス．
+    obs : TensorDict or None
+        観測バッチ（``{"policy": [B, history_len * single_obs_dim]}``）．
+    actions : torch.Tensor or None
+        アクションバッチ（``[B, num_actions]``）．
+
+    Returns
+    -------
+    tuple[TensorDict | None, torch.Tensor | None]
+        元データと左右反転データをバッチ次元に結合した拡張テンソル群．
+    """
+    n_act = int(getattr(env, "num_actions", 24))
+    if n_act != 24:
+        raise ValueError(f"r1_symmetry_augmentation expects 24-DOF R1 model, got num_actions={n_act}")
+
+    obs_aug: TensorDict | None = None
+    if obs is not None:
+        policy_obs = obs["policy"]
+        device = policy_obs.device
+        dtype = policy_obs.dtype
+        batch_size = policy_obs.shape[0]
+        history_len = int(getattr(env, "history_len", 5))
+        single_dim = policy_obs.shape[1] // history_len
+
+        perm = torch.tensor(_R1_24_MIRROR_PERM, device=device, dtype=torch.long)
+        signs = torch.tensor(_R1_24_MIRROR_SIGNS, device=device, dtype=dtype)
+        cmd_signs = torch.tensor([1.0, -1.0, -1.0], device=device, dtype=dtype)
+        grav_signs = torch.tensor([1.0, -1.0, 1.0], device=device, dtype=dtype)
+        ang_signs = torch.tensor([-1.0, 1.0, -1.0], device=device, dtype=dtype)
+        lin_signs = torch.tensor([1.0, -1.0, 1.0], device=device, dtype=dtype)
+        clock_perm = torch.tensor(_CLOCK_MIRROR_PERM, device=device, dtype=torch.long)
+
+        frames = policy_obs.view(batch_size, history_len, single_dim)
+        mirrored_frames = torch.empty_like(frames)
+        mirrored_frames[..., 0:3] = frames[..., 0:3] * cmd_signs
+        mirrored_frames[..., 3:6] = frames[..., 3:6] * grav_signs
+        mirrored_frames[..., 6:9] = frames[..., 6:9] * ang_signs
+        mirrored_frames[..., 9:12] = frames[..., 9:12] * lin_signs
+        mirrored_frames[..., 12 : 12 + n_act] = frames[..., 12 : 12 + n_act][..., perm] * signs
+        mirrored_frames[..., 12 + n_act : 12 + 2 * n_act] = (
+            frames[..., 12 + n_act : 12 + 2 * n_act][..., perm] * signs
+        )
+        mirrored_frames[..., 12 + 2 * n_act : 12 + 3 * n_act] = (
+            frames[..., 12 + 2 * n_act : 12 + 3 * n_act][..., perm] * signs
+        )
+        mirrored_frames[..., 12 + 3 * n_act : 16 + 3 * n_act] = frames[
+            ..., 12 + 3 * n_act : 16 + 3 * n_act
+        ][..., clock_perm]
+
+        mirrored_policy = mirrored_frames.reshape(batch_size, -1)
+        obs_aug = TensorDict(
+            {"policy": torch.cat([policy_obs, mirrored_policy], dim=0)},
+            batch_size=[batch_size * 2],
+        )
+
+    actions_aug: torch.Tensor | None = None
+    if actions is not None:
+        device = actions.device
+        dtype = actions.dtype
+        perm = torch.tensor(_R1_24_MIRROR_PERM, device=device, dtype=torch.long)
+        signs = torch.tensor(_R1_24_MIRROR_SIGNS, device=device, dtype=dtype)
+        mirrored_actions = actions[:, perm] * signs
+        actions_aug = torch.cat([actions, mirrored_actions], dim=0)
+
+    return obs_aug, actions_aug
+
+
+def quat_rotate_inverse(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """ワールド座標系のベクトルをクォータニオン (w, x, y, z) を用いてボディ局所座標系に変換する．"""
+    w = q[:, 0:1]
+    xyz = q[:, 1:4]
+    a = v * (2.0 * w**2 - 1.0)
+    b = torch.cross(xyz, v, dim=-1) * (2.0 * w)
+    c = xyz * (2.0 * torch.sum(xyz * v, dim=-1, keepdim=True))
+    return a - b + c
+
+
+def get_gravity_orientation(q: torch.Tensor) -> torch.Tensor:
+    """ワールド重力ベクトル [0, 0, -1] をロボット局所ベースフレームに射影する．"""
+    w = q[:, 0]
+    x = q[:, 1]
+    y = q[:, 2]
+    z = q[:, 3]
+    gx = -2.0 * (x * z - w * y)
+    gy = -2.0 * (y * z + w * x)
+    gz = -(1.0 - 2.0 * (x**2 + y**2))
+    return torch.stack([gx, gy, gz], dim=-1)
+
+
+def quat_to_rpy(q: torch.Tensor) -> torch.Tensor:
+    """クォータニオン (w, x, y, z) をロール，ピッチ，ヨー角 [rad] に変換する．"""
+    w = q[:, 0]
+    x = q[:, 1]
+    y = q[:, 2]
+    z = q[:, 3]
+    r32 = 2.0 * (y * z + w * x)
+    r33 = 1.0 - 2.0 * (x**2 + y**2)
+    r31 = 2.0 * (x * z - w * y)
+    r21 = 2.0 * (x * y + w * z)
+    r11 = 1.0 - 2.0 * (y**2 + z**2)
+    roll = torch.atan2(r32, r33)
+    pitch = torch.asin(-torch.clamp(r31, -0.999999, 0.999999))
+    yaw = torch.atan2(r21, r11)
+    return torch.stack([roll, pitch, yaw], dim=-1)
+
+
+class UnitreeR1(VecEnv):
+    """Unitree R1 のエンティティ制御および並列 GPU 強化学習環境を一括管理する統合クラス．
+
+    Parameters
+    ----------
+    scene : genesis.Scene, optional
+        外部で生成された Scene．指定された場合は単一ロボットエンティティ制御モードとして動作する．
+        None の場合は並列強化学習環境モードとして自律的に Scene および並列環境群を構築する．
+    config : dict or str, optional
+        ロボット構成設定辞書または YAML ファイルのパス．None の場合は ``config/robot/unitree_r1.yaml`` を使用する．
+    env_cfg : dict or str, optional
+        強化学習環境設定辞書または YAML ファイルのパス．None の場合は ``config/env/r1_walk.yaml`` を使用する．
+    terrain_cfg : str, optional
+        地形検証用 YAML 設定ファイルのパス．None の場合は基底 Plane のみを配置する．
+    num_envs : int, optional
+        並列環境数．None の場合は env_cfg の設定値（既定 4096）を使用する．
+    device : str or torch.device, optional
+        テンソル演算を実行するデバイス．既定値は "cuda:0"（利用不可時は "cpu"）．
+    show_viewer : bool, optional
+        Genesis ビューアを表示するかどうか．既定値は False．
+    record : bool, optional
+        評価録画用カメラを初期化するかどうか．既定値は False．
+    camera_env_idx : int, optional
+        カメラ追従・ビューア初期注視対象の環境インデックス．None の場合はランダムに抽選する．
+    spawn_pos : tuple of float, optional
+        単一モード時の初期スポーン位置 (x, y, z) [m]．
+    spawn_quat : tuple of float, optional
+        単一モード時の初期スポーン姿勢クォータニオン (w, x, y, z)．
+
+    Notes
+    -----
+    rsl_rl.env.VecEnv を直接継承しており，robot.env プロパティ経由でも自分自身（VecEnv）を
+    透過的に取得できるため，OnPolicyRunner(env=robot.env) および OnPolicyRunner(env=robot)
+    の双方に対応する．
+    通常の標準出力は行わず，警告時のみ標準エラーへ英語の CAUTION を出力する．
+    """
+
+    def __init__(
+        self,
+        scene: gs.Scene | None = None,
+        config: dict[str, Any] | str | None = None,
+        env_cfg: dict[str, Any] | str | None = None,
+        terrain_cfg: str | None = None,
+        num_envs: int | None = None,
+        device: str | torch.device = "cuda:0",
+        show_viewer: bool = False,
+        record: bool = False,
+        camera_env_idx: int | None = None,
+        spawn_pos: tuple[float, float, float] | list[float] | None = None,
+        spawn_quat: tuple[float, float, float, float] | list[float] | None = None,
+    ) -> None:
+        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
+        self.show_viewer = show_viewer
+        self.record = record
+        self._camera: Any | None = None
+        self._is_recording: bool = False
+        self._cfg = self._load_config(config, "config/robot/unitree_r1.yaml")
+
+        self._joint_names: list[str] = list(self._cfg.get("joint_names", []))
+        self._action_scale: float = float(self._cfg.get("default_action_scale", self._cfg.get("action_scale", 0.15)))
+        self._action_scales: torch.Tensor | None = None
+        self.foot_height_offset: float = float(self._cfg.get("foot_height_offset", 0.055))
+        self._motor_dofs: list[int] = []
+        self._default_dof_pos: torch.Tensor | None = None
+        self._base_kp: torch.Tensor | None = None
+        self._base_kd: torch.Tensor | None = None
+        self._effort_limit: torch.Tensor | None = None
+        self._dof_lower_limits: torch.Tensor | None = None
+        self._dof_upper_limits: torch.Tensor | None = None
+        self._dof_soft_lower_limits: torch.Tensor | None = None
+        self._dof_soft_upper_limits: torch.Tensor | None = None
+        self._pose_std_standing: torch.Tensor | None = None
+        self._pose_std_walking: torch.Tensor | None = None
+        self._pose_std_running: torch.Tensor | None = None
+        self._left_foot_idx: int = -1
+        self._right_foot_idx: int = -1
+        self._torso_idx: int = -1
+        self._is_setup: bool = False
+        self._terrain: TerrainGenerator | None = None
+        self._fixed_command: torch.Tensor | None = None
+        self.enable_push: bool = not record
+        self._eval_push_override: bool = False
+        self.enable_debug_vectors: bool = False
+        self.common_step_counter: int = 0
+        self._spawn_pos: tuple[float, float, float] = tuple(
+            float(v) for v in (spawn_pos if spawn_pos is not None else self._cfg.get("spawn_pos", [0.0, 0.0, 0.735]))
+        )
+        self._spawn_quat: tuple[float, float, float, float] = tuple(
+            float(v) for v in (spawn_quat if spawn_quat is not None else self._cfg.get("spawn_quat", [1.0, 0.0, 0.0, 0.0]))
+        )
+
+        if scene is not None:
+            # 単一ロボットエンティティ制御モード（tests/check_genesis.py 等向け）
+            self._is_env_mode = False
+            self._scene = scene
+            self.num_envs = 1
+            self.camera_env_idx = 0
+            sim_dt_attr = getattr(getattr(scene, "sim", None), "dt", None)
+            self.dt = float(sim_dt_attr if sim_dt_attr is not None else 0.01)
+            self.reward_weights = {}
+            if self.record:
+                self._camera = self._scene.add_camera(
+                    res=(1280, 720),
+                    pos=(2.2, -2.2, 1.35),
+                    lookat=(self._spawn_pos[0], self._spawn_pos[1], self._spawn_pos[2] - 0.08),
+                    fov=45,
+                    GUI=False,
+                )
+            self._build_robot_entity(self._spawn_pos, self._spawn_quat)
+        else:
+            # 強化学習並列ベクトル環境モード
+            self._is_env_mode = True
+            self.env_cfg = self._load_config(env_cfg, "config/env/r1_walk.yaml")
+            self.cfg = {**self.env_cfg, **self._cfg}
+
+            self.num_envs = int(num_envs if num_envs is not None else self.env_cfg.get("num_envs", 4096))
+            if camera_env_idx is not None:
+                if not (0 <= camera_env_idx < self.num_envs):
+                    raise ValueError(f"camera_env_idx must be in range [0, {self.num_envs - 1}], got {camera_env_idx}")
+                self.camera_env_idx = int(camera_env_idx)
+            else:
+                self.camera_env_idx = random.randrange(self.num_envs) if self.num_envs > 1 else 0
+            self.sim_dt = float(self.env_cfg.get("sim_dt", 0.005))
+            self.decimation = int(self.env_cfg.get("decimation", 4))
+            self.dt = self.sim_dt * self.decimation
+
+            self.max_episode_length = int(float(self.env_cfg.get("episode_length_s", 20.0)) / self.dt)
+            self.episode_length_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
+
+            self.history_len = int(self.env_cfg.get("history_len", 5))
+            self.num_actions = len(self._joint_names) if self._joint_names else 24
+            self.single_obs_dim = 16 + 3 * self.num_actions
+            self.num_obs = self.single_obs_dim * self.history_len
+
+            self.reward_weights = self.env_cfg.get("rewards", {})
+            self.term_cfg = self.env_cfg.get("termination", {})
+            self.obs_scales = self.env_cfg.get("obs_scales", {})
+            self.domain_rand_cfg = self.env_cfg.get("domain_rand", {})
+
+            # Domain Randomization 設定の展開
+            self.randomize_friction = bool(self.domain_rand_cfg.get("randomize_friction", True))
+            fric_range = self.domain_rand_cfg.get("friction_range", [0.4, 1.2])
+            self.friction_range = (float(fric_range[0]), float(fric_range[1]))
+            self.randomize_pd_gains = bool(self.domain_rand_cfg.get("randomize_pd_gains", True))
+            kp_r = self.domain_rand_cfg.get("kp_range", [0.9, 1.1])
+            kd_r = self.domain_rand_cfg.get("kd_range", [0.9, 1.1])
+            self.kp_range = (float(kp_r[0]), float(kp_r[1]))
+            self.kd_range = (float(kd_r[0]), float(kd_r[1]))
+            self.push_robots = bool(self.domain_rand_cfg.get("push_robots", True))
+            self.push_interval_s = float(self.domain_rand_cfg.get("push_interval_s", 6.0))
+            self.push_interval_steps = max(1, round(self.push_interval_s / self.dt))
+            self.max_push_vel_xy = float(self.domain_rand_cfg.get("max_push_vel_xy", 0.35))
+            self.push_recovery_duration = float(self.domain_rand_cfg.get("push_recovery_duration_s", 1.8))
+
+            gait_cfg = self.env_cfg.get("gait", {})
+            self.gait_period = float(gait_cfg.get("period", 0.6))
+            self.gait_freq = float(gait_cfg.get("frequency", 1.0 / max(1e-6, self.gait_period)))
+            self.gait_duty_threshold = float(gait_cfg.get("duty_threshold", 0.56))
+            self.gait_cmd_threshold = float(gait_cfg.get("command_threshold", 0.1))
+            self.walking_threshold = float(gait_cfg.get("walking_threshold", 0.1))
+            self.running_threshold = float(gait_cfg.get("running_threshold", 1.5))
+            self.swing_height = float(gait_cfg.get("swing_height", 0.10))
+            self.nominal_base_height = float(gait_cfg.get("nominal_base_height", 0.73))
+            self.nominal_feet_distance = float(gait_cfg.get("nominal_feet_distance", 0.164))
+            dist_range = gait_cfg.get("feet_distance_range", [0.12, 0.24])
+            self.min_feet_distance = float(dist_range[0])
+            self.max_feet_distance = float(dist_range[1])
+            self.arm_swing_amp = float(gait_cfg.get("arm_swing_amp", 0.25))
+
+            # コマンド範囲および 6 モード別サンプリング確率設定
+            cmd_cfg = self.env_cfg.get("commands", {})
+            self.command_ranges = {
+                "lin_vel_x": cmd_cfg.get("lin_vel_x", [-0.5, 1.0]),
+                "lin_vel_y": cmd_cfg.get("lin_vel_y", [-0.35, 0.35]),
+                "ang_vel_yaw": cmd_cfg.get("ang_vel_yaw", [-0.8, 0.8]),
+            }
+            self.deadband_lin_vel_x = float(cmd_cfg.get("deadband_lin_vel_x", 0.15))
+            self.deadband_lin_vel_y = float(cmd_cfg.get("deadband_lin_vel_y", 0.10))
+            self.deadband_ang_vel_yaw = float(cmd_cfg.get("deadband_ang_vel_yaw", 0.10))
+            self.standing_prob = float(cmd_cfg.get("standing_prob", 0.15))
+            self.forward_prob = float(cmd_cfg.get("forward_prob", 0.25))
+            self.backward_prob = float(cmd_cfg.get("backward_prob", 0.15))
+            self.lateral_prob = float(cmd_cfg.get("lateral_prob", 0.15))
+            self.turn_prob = float(cmd_cfg.get("turn_prob", 0.10))
+            self.omni_prob = float(cmd_cfg.get("omni_prob", 0.20))
+            self.resampling_time_s = float(cmd_cfg.get("resampling_time_s", 8.0))
+
+            # Scene と地形・ロボットの構築
+            self._build_vectorized_scene(terrain_cfg)
+            self._init_buffers()
+            self.reset()
+            self._place_viewer_camera()
+
+    @staticmethod
+    def _load_config(config: dict[str, Any] | str | None, default_rel_path: str) -> dict[str, Any]:
+        """設定を読み込んで辞書として返す．"""
+        project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+        if config is None:
+            config_path = project_root / default_rel_path
+            with config_path.open(encoding="utf-8") as stream:
+                loaded = yaml.safe_load(stream)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Config at {config_path} must be a mapping")
+            return loaded
+        elif isinstance(config, str):
+            cfg_path = Path(config).expanduser()
+            if not cfg_path.is_absolute():
+                cfg_path = project_root / cfg_path
+            with cfg_path.open(encoding="utf-8") as stream:
+                loaded = yaml.safe_load(stream)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Config at {cfg_path} must be a mapping")
+            return loaded
+        elif isinstance(config, dict):
+            return config.copy()
+        else:
+            raise TypeError("config must be a dictionary, file path string, or None")
+
+    def _build_robot_entity(
+        self,
+        spawn_pos: tuple[float, float, float] | list[float] | None = None,
+        spawn_quat: tuple[float, float, float, float] | list[float] | None = None,
+    ) -> None:
+        """単一ロボットエンティティ（MJCF / URDF）を生成して Scene に追加する．"""
+        pos = tuple(spawn_pos) if spawn_pos is not None else tuple(self._spawn_pos)
+        quat = tuple(spawn_quat) if spawn_quat is not None else tuple(self._spawn_quat)
+
+        project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+        model_relative = self._cfg.get("mjcf_path") or self._cfg.get(
+            "urdf_path", "assets/robots/unitree_r1_description/mjcf/unitree_r1.mjcf"
+        )
+        model_source = (project_root / model_relative).resolve()
+        if not model_source.exists():
+            raise FileNotFoundError(f"Robot description file not found: {model_source}")
+
+        if model_source.suffix.lower() in {".mjcf", ".xml"}:
+            robot_description = mjcf_path_solver(str(model_source))
+            self._entity = self._scene.add_entity(
+                gs.morphs.MJCF(
+                    file=robot_description,
+                    pos=pos,
+                    quat=quat,
+                )
+            )
+        else:
+            robot_description = urdf_path_solver(str(model_source))
+            self._entity = self._scene.add_entity(
+                gs.morphs.URDF(
+                    file=robot_description,
+                    pos=pos,
+                    quat=quat,
+                )
+            )
+
+    def _build_vectorized_scene(self, terrain_cfg: str | None) -> None:
+        """Genesis 並列 Scene，地形，およびロボットエンティティ群を構築する．"""
+        if not getattr(gs, "_initialized", False):
+            logging_level = self.env_cfg.get("genesis_logging_level", "warning")
+            gs.init(logging_level=logging_level)
+
+        sim_options = gs.options.SimOptions(dt=self.sim_dt)
+        rigid_options = gs.options.RigidOptions(dt=self.sim_dt)
+
+        viewer_options = None
+        if self.show_viewer:
+            viewer_options = gs.options.ViewerOptions(
+                camera_pos=(3.0, -3.0, 1.8),
+                camera_lookat=(0.0, 0.0, 0.6),
+                camera_fov=45,
+                res=(1280, 720),
+                refresh_rate=60,
+            )
+
+        self._scene = gs.Scene(
+            sim_options=sim_options,
+            rigid_options=rigid_options,
+            viewer_options=viewer_options,
+            show_viewer=self.show_viewer,
+        )
+
+        # 地形の設定
+        project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+        if terrain_cfg:
+            cfg_p = Path(terrain_cfg)
+            if not cfg_p.is_absolute():
+                cfg_p = project_root / cfg_p
+            self._terrain = TerrainGenerator(self._scene)
+            self._terrain.load_config(str(cfg_p))
+            self._scene = self._terrain.generate()
+        else:
+            self._scene.add_entity(gs.morphs.Plane())
+
+        # 録画用カメラの設定（record 指定時または env_cfg で record=True の場合）
+        if self.record or bool(self.env_cfg.get("record", False)):
+            cam_res = tuple(self.env_cfg.get("record_res", [1280, 720]))
+            cam_pos = tuple(self.env_cfg.get("record_pos", [2.5, -2.5, 1.5]))
+            cam_lookat = tuple(self.env_cfg.get("record_lookat", [0.0, 0.0, 0.6]))
+            cam_fov = float(self.env_cfg.get("record_fov", 45))
+            self._camera = self._scene.add_camera(
+                res=cam_res,
+                pos=cam_pos,
+                lookat=cam_lookat,
+                fov=cam_fov,
+                GUI=False,
+                env_idx=self.camera_env_idx,
+            )
+
+        # ロボットエンティティの生成
+        self._build_robot_entity()
+
+        # 並列 Scene のビルド
+        env_spacing = tuple(self.env_cfg.get("env_spacing", [2.5, 2.5]))
+        self._scene.build(n_envs=self.num_envs, env_spacing=env_spacing)
+
+        # ロボット追従カメラの設定
+        if self._camera is not None and bool(self.env_cfg.get("record_follow", True)):
+            self._camera.follow_entity(self._entity)
+
+        # 関節マッピングおよびゲイン・トルク上限・アクションスケール設定
+        self.setup_dofs(device=self.device)
+
+    def _init_buffers(self) -> None:
+        """GPU テンソルバッファを初期化する．"""
+        self.commands = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+        self.command_time = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.is_standing = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+
+        self.actions = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+        self.last_actions = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+        self.last_last_actions = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+
+        self.dof_pos = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+        self.dof_vel = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+        self.last_dof_vel = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+        self.dof_torques = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+
+        self.base_pos = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+        self.base_quat = torch.zeros(self.num_envs, 4, device=self.device, dtype=torch.float32)
+        self.base_quat[:, 0] = 1.0
+        self.base_lin_vel = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+        self.base_ang_vel = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+        self.torso_quat = torch.zeros(self.num_envs, 4, device=self.device, dtype=torch.float32)
+        self.torso_quat[:, 0] = 1.0
+        self.torso_ang_vel = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+
+        self.feet_pos = torch.zeros(self.num_envs, 2, 3, device=self.device, dtype=torch.float32)
+        self.feet_quat = torch.zeros(self.num_envs, 2, 4, device=self.device, dtype=torch.float32)
+        self.feet_quat[:, :, 0] = 1.0
+        self.feet_vel = torch.zeros(self.num_envs, 2, 3, device=self.device, dtype=torch.float32)
+        self.feet_ang_vel = torch.zeros(self.num_envs, 2, 3, device=self.device, dtype=torch.float32)
+        self.feet_contact_forces = torch.zeros(self.num_envs, 2, 3, device=self.device, dtype=torch.float32)
+        self.feet_contact = torch.ones(self.num_envs, 2, device=self.device, dtype=torch.bool)
+        self.last_contacts = torch.ones(self.num_envs, 2, device=self.device, dtype=torch.bool)
+        self.feet_air_time = torch.zeros(self.num_envs, 2, device=self.device, dtype=torch.float32)
+
+        self.push_recovery_timer = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.push_vis_timer = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.last_push_vel = torch.zeros(self.num_envs, 2, device=self.device, dtype=torch.float32)
+
+        self.gait_phase = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.obs_history_buf = torch.zeros(
+            self.num_envs, self.history_len, self.single_obs_dim, device=self.device, dtype=torch.float32
+        )
+
+        self.rew_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        self.reset_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self.timeout_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self.fall_down_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self.excess_tilt_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self.extras: dict[str, Any] = {}
+
+    @property
+    def env(self) -> UnitreeR1:
+        """rsl_rl 互換の VecEnv 学習環境インスタンス（自身）を返す．"""
+        return self
+
+    @property
+    def entity(self) -> Any:
+        """Genesis の RigidEntity インスタンスを返す．"""
+        return self._entity
+
+    @property
+    def num_dofs(self) -> int:
+        """可動モータ関節数（26）を返す．"""
+        return len(self._joint_names)
+
+    @property
+    def motor_dofs(self) -> list[int]:
+        """エンティティ内の可動モータローカル DOF インデックスリストを返す．"""
+        return self._motor_dofs.copy()
+
+    @property
+    def default_dof_pos(self) -> torch.Tensor:
+        """ノミナル立位姿勢の関節角テンソル [rad] を返す．"""
+        if self._default_dof_pos is None:
+            raise RuntimeError("Robot joints are not set up yet. Call setup_dofs() after scene.build().")
+        return self._default_dof_pos
+
+    @property
+    def joint_names(self) -> list[str]:
+        """26 個の可動関節名リストを返す．"""
+        return self._joint_names.copy()
+
+    @property
+    def left_foot_idx(self) -> int:
+        """左足リンクのインデックスを返す．"""
+        return self._left_foot_idx
+
+    @property
+    def right_foot_idx(self) -> int:
+        """右足リンクのインデックスを返す．"""
+        return self._right_foot_idx
+
+    @property
+    def action_scale(self) -> float:
+        """既定のアクションスケーリング係数を返す．"""
+        return self._action_scale
+
+    @property
+    def action_scales(self) -> torch.Tensor:
+        """26 個の可動関節別のアクションスケールテンソルを返す．"""
+        if self._action_scales is None:
+            raise RuntimeError("Robot joints are not set up yet. Call setup_dofs() after scene.build().")
+        return self._action_scales
+
+    @property
+    def camera(self) -> Any | None:
+        """録画用カメラオブジェクトを返す．未初期化時は None．"""
+        return self._camera
+
+    def is_recording(self) -> bool:
+        """現在動画録画中かどうかを返す．"""
+        return self._is_recording
+
+    def start_recording(self, filename: str | Path, fps: int | None = None) -> None:
+        """カメラビューの動画録画を開始する．
+
+        Parameters
+        ----------
+        filename : str or Path
+            保存先動画ファイルのパス（例: logs/eval_video.mp4）．
+        fps : int, optional
+            録画フレームレート．None の場合は 1.0 / self.dt を自動適用する．
+
+        Raises
+        ------
+        RuntimeError
+            カメラが初期化されていない場合（record=True で初期化されていない場合）．
+        """
+        if self._camera is None:
+            raise RuntimeError("Camera is not initialized. Ensure 'record=True' is passed when instantiating UnitreeR1.")
+        filepath = Path(filename)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        record_fps = fps if fps is not None else round(1.0 / self.dt)
+        self._camera.start_recording(save_to_filename=str(filepath), fps=record_fps)
+        self._is_recording = True
+
+    def stop_recording(self) -> None:
+        """カメラ動画録画を停止し，ファイルを確定保存する．"""
+        if self._camera is not None and self._is_recording:
+            self._camera.stop_recording()
+            self._is_recording = False
+
+    def render_camera(self) -> None:
+        """録画中であればカメラの 1 フレームを描画して動画ストリームへ書き込む．"""
+        if self._is_recording and self._camera is not None:
+            self._camera.render()
+
+    def set_fixed_command(
+        self, command: list[float] | tuple[float, float, float] | torch.Tensor | None
+    ) -> None:
+        """評価時などに全環境の速度コマンド [vx, vy, wz] を固定し，観測履歴を即時同期する．
+
+        Parameters
+        ----------
+        command : list of float, tuple of float, torch.Tensor, or None
+            固定する目標速度コマンド [vx, vy, wz]．None を指定すると固定を解除する．
+        """
+        if command is None:
+            self._fixed_command = None
+            return
+
+        if isinstance(command, torch.Tensor):
+            cmd_tensor = command.to(device=self.device, dtype=torch.float32).view(3)
+        else:
+            cmd_tensor = torch.tensor(list(command), device=self.device, dtype=torch.float32).view(3)
+
+        self._fixed_command = cmd_tensor
+        if not self._eval_push_override:
+            self.enable_push = False
+
+        if self._is_env_mode:
+            all_envs = torch.arange(self.num_envs, device=self.device)
+            self._resample_commands(all_envs)
+            self.gait_phase = torch.where(
+                self.is_standing,
+                torch.zeros_like(self.gait_phase),
+                self.gait_phase,
+            )
+            single_obs = self._compute_single_obs()
+            for h in range(self.history_len):
+                self.obs_history_buf[:, h, :] = single_obs
+
+    def enable_eval_push(self, max_vel_xy: float = 0.35, interval_s: float = 3.0) -> None:
+        """評価時に周期的なインパルス外乱プッシュを強制有効化する．
+
+        Parameters
+        ----------
+        max_vel_xy : float, optional
+            印加する水平並進速度摂動の最大振幅 [m/s]．既定値は 0.35．
+        interval_s : float, optional
+            プッシュを印加する周期 [s]．既定値は 3.0．
+        """
+        self._eval_push_override = True
+        self.enable_push = True
+        self.push_robots = True
+        self.max_push_vel_xy = float(max_vel_xy)
+        self.push_interval_s = float(interval_s)
+        self.push_interval_steps = max(1, round(self.push_interval_s / self.dt))
+
+    def setup_dofs(self, device: str | torch.device | None = None) -> None:
+        """Scene ビルド後に関節マッピング，PD ゲイン，トルク上限，部位別アクションスケール，初期姿勢を設定する．"""
+        if device is None:
+            target_device = torch.device(
+                gs.device if hasattr(gs, "device") and gs.device is not None else ("cuda:0" if torch.cuda.is_available() else "cpu")
+            )
+        else:
+            target_device = torch.device(device)
+
+        if not hasattr(self._entity, "joints") or len(self._entity.joints) <= 1:
+            raise RuntimeError("Entity joints not available. Ensure scene.build() has been called.")
+
+        revolute_joints = self._entity.joints[1:]
+        entity_joint_names = [j.name for j in revolute_joints]
+
+        if self._joint_names and entity_joint_names != self._joint_names:
+            motor_dofs = []
+            for name in self._joint_names:
+                matched_joints = [
+                    (idx, j) for idx, j in enumerate(revolute_joints) if j.name == name
+                ]
+                if not matched_joints:
+                    raise RuntimeError(f"Joint '{name}' defined in config was not found in robot entity.")
+                idx, j = matched_joints[0]
+                dofs_local = getattr(j, "dofs_idx_local", None)
+                motor_dofs.append(int(dofs_local[0]) if dofs_local else idx + 6)
+            self._motor_dofs = motor_dofs
+        else:
+            self._motor_dofs = [
+                int(j.dofs_idx_local[0]) if getattr(j, "dofs_idx_local", None) else idx + 6
+                for idx, j in enumerate(revolute_joints)
+            ]
+
+        left_link_name = self._cfg.get("left_foot_link_name", "left_ankle_roll_link")
+        right_link_name = self._cfg.get("right_foot_link_name", "right_ankle_roll_link")
+        torso_link_name = self._cfg.get("torso_link_name", "torso_link")
+        for idx, link in enumerate(self._entity.links):
+            if link.name == left_link_name:
+                self._left_foot_idx = idx
+            elif link.name == right_link_name:
+                self._right_foot_idx = idx
+            elif link.name == torso_link_name:
+                self._torso_idx = idx
+        if self._torso_idx < 0:
+            for idx, link in enumerate(self._entity.links):
+                if link.name in ("torso_link", "waist_yaw_link"):
+                    self._torso_idx = idx
+                    break
+
+        kp_dict = self._cfg.get("joint_kp", {})
+        kd_dict = self._cfg.get("joint_kd", {})
+        effort_dict = self._cfg.get("joint_effort_limit", {})
+        scale_dict = self._cfg.get("joint_action_scales", {})
+
+        default_kp = float(self._cfg.get("default_kp", 100.0))
+        default_kd = float(self._cfg.get("default_kd", 2.0))
+        default_effort = float(self._cfg.get("default_effort_limit", 60.0))
+        default_scale = float(self._cfg.get("default_action_scale", self._action_scale))
+
+        self._base_kp = self._resolve_joint_param_tensor(kp_dict, default_kp, target_device)
+        self._base_kd = self._resolve_joint_param_tensor(kd_dict, default_kd, target_device)
+        self._effort_limit = self._resolve_joint_param_tensor(effort_dict, default_effort, target_device)
+        self._action_scales = self._resolve_joint_param_tensor(scale_dict, default_scale, target_device)
+
+        self._entity.set_dofs_kp(self._base_kp, dofs_idx_local=self._motor_dofs)
+        self._entity.set_dofs_kv(self._base_kd, dofs_idx_local=self._motor_dofs)
+        if hasattr(self._entity, "set_dofs_force_range"):
+            self._entity.set_dofs_force_range(
+                -self._effort_limit,
+                self._effort_limit,
+                dofs_idx_local=self._motor_dofs,
+            )
+
+        # 関節可動域およびソフトリミット（可動域 90%）の取得
+        if hasattr(self._entity, "get_dofs_limit"):
+            try:
+                raw_low, raw_high = self._entity.get_dofs_limit(dofs_idx_local=self._motor_dofs)
+                low_t = torch.as_tensor(raw_low, device=target_device, dtype=torch.float32).reshape(-1)
+                high_t = torch.as_tensor(raw_high, device=target_device, dtype=torch.float32).reshape(-1)
+                if low_t.numel() == len(self._motor_dofs) and high_t.numel() == len(self._motor_dofs):
+                    self._dof_lower_limits = low_t
+                    self._dof_upper_limits = high_t
+                    mid = 0.5 * (low_t + high_t)
+                    half_span = 0.5 * (high_t - low_t)
+                    self._dof_soft_lower_limits = mid - 0.9 * half_span
+                    self._dof_soft_upper_limits = mid + 0.9 * half_span
+            except Exception:
+                pass
+
+        # 速度領域別ガウス姿勢許容標準偏差テンソル（Unitree-R1-Flat 準拠）
+        rw = getattr(self, "reward_weights", {})
+        self._pose_std_standing = self._resolve_joint_param_tensor(rw.get("pose_std_standing", 0.05), 0.05, target_device)
+        self._pose_std_walking = self._resolve_joint_param_tensor(rw.get("pose_std_walking", 0.15), 0.15, target_device)
+        self._pose_std_running = self._resolve_joint_param_tensor(rw.get("pose_std_running", 0.25), 0.25, target_device)
+
+        default_angles_dict = self._cfg.get("default_joint_angles", {})
+        default_angles_list = [float(default_angles_dict.get(name, 0.0)) for name in self._joint_names]
+        self._default_dof_pos = torch.tensor(default_angles_list, device=target_device, dtype=torch.float32)
+
+        # 単一ロボット制御モードでの録画カメラ追従設定（scene.build() 後のみ有効）
+        if not self._is_env_mode and self._camera is not None:
+            self._camera.follow_entity(self._entity)
+
+        self._is_setup = True
+
+    def _resolve_joint_param_tensor(
+        self,
+        param_spec: dict[str, float] | float | int,
+        default_val: float,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """部位名部分一致（長いキー優先）またはスカラー指定から全関節用 1D テンソルを生成する．"""
+        if not isinstance(param_spec, dict):
+            scalar = float(param_spec)
+            return torch.full((len(self._joint_names),), scalar, device=device, dtype=torch.float32)
+
+        sorted_items = sorted(param_spec.items(), key=lambda kv: len(kv[0]), reverse=True)
+        values = []
+        for name in self._joint_names:
+            matched = float(default_val)
+            for group, val in sorted_items:
+                if group in name:
+                    matched = float(val)
+                    break
+            values.append(matched)
+        return torch.tensor(values, device=device, dtype=torch.float32)
+
+    def _apply_domain_randomization(self) -> None:
+        """摩擦係数および PD ゲインのドメインランダマイゼーションを適用する．"""
+        if not self._is_env_mode or not self.enable_push or (self._fixed_command is not None and not self._eval_push_override):
+            return
+
+        if self.randomize_friction and hasattr(self._entity, "set_friction"):
+            low_f, high_f = self.friction_range
+            sampled_mu = float(low_f + torch.rand(1, device=self.device).item() * (high_f - low_f))
+            try:
+                self._entity.set_friction(sampled_mu)
+            except Exception:
+                pass
+
+        if self.randomize_pd_gains and self._base_kp is not None and self._base_kd is not None:
+            low_kp, high_kp = self.kp_range
+            low_kd, high_kd = self.kd_range
+            kp_scale = low_kp + torch.rand_like(self._base_kp) * (high_kp - low_kp)
+            kd_scale = low_kd + torch.rand_like(self._base_kd) * (high_kd - low_kd)
+            self._entity.set_dofs_kp(self._base_kp * kp_scale, dofs_idx_local=self._motor_dofs)
+            self._entity.set_dofs_kv(self._base_kd * kd_scale, dofs_idx_local=self._motor_dofs)
+
+    def _push_robots(self, env_ids: torch.Tensor | None = None) -> bool:
+        """指定環境または全環境のベース水平並進速度へランダムなインパルス外乱を印加する．"""
+        if not self.push_robots or not self.enable_push or (self._fixed_command is not None and not self._eval_push_override):
+            return False
+
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, device=self.device)
+        if env_ids.numel() == 0:
+            return False
+
+        delta_vel_xy = (
+            torch.rand(env_ids.numel(), 2, device=self.device, dtype=torch.float32) * 2.0 - 1.0
+        ) * self.max_push_vel_xy
+        new_vel_xy = self.base_lin_vel[env_ids, :2] + delta_vel_xy
+        self._entity.set_dofs_velocity(new_vel_xy, dofs_idx_local=[0, 1], envs_idx=env_ids)
+        self.base_lin_vel[env_ids, :2] = new_vel_xy
+        self.push_recovery_timer[env_ids] = self.push_recovery_duration
+        self.push_vis_timer[env_ids] = 0.6
+        self.last_push_vel[env_ids] = delta_vel_xy
+        return True
+
+    def _place_viewer_camera(self) -> None:
+        """初期スポーン位置に基づいてビューアカメラを対象ロボット近傍に配置する．"""
+        if not self.show_viewer or self._scene is None:
+            return
+        viewer = getattr(self._scene, "viewer", None)
+        if viewer is None:
+            return
+
+        target_env = self.camera_env_idx
+        envs_offset = np.zeros(3, dtype=np.float64)
+        if hasattr(self._scene, "envs_offset") and self._scene.envs_offset is not None:
+            if target_env < len(self._scene.envs_offset):
+                envs_offset = np.asarray(self._scene.envs_offset[target_env], dtype=np.float64)
+
+        if isinstance(self.base_pos, torch.Tensor) and target_env < self.base_pos.shape[0]:
+            base_p = self.base_pos[target_env].detach().cpu().numpy()
+        else:
+            base_p = np.array([0.0, 0.0, 0.72], dtype=np.float64)
+
+        robot_world_pos = base_p + envs_offset
+        lookat = robot_world_pos + np.array([0.0, 0.0, -0.12], dtype=np.float64)
+        pos = lookat + np.array([3.0, -3.0, 1.2], dtype=np.float64)
+
+        viewer.set_camera_pose(pos=pos, lookat=lookat)
+
+        # マウス回転・ズームの中心（Trackball の target）もロボット位置に更新
+        pyrender_viewer = getattr(viewer, "_pyrender_viewer", None)
+        if pyrender_viewer is not None:
+            trackball = getattr(pyrender_viewer, "_trackball", None)
+            if trackball is not None:
+                if hasattr(trackball, "_target"):
+                    trackball._target = np.asarray(lookat, dtype=np.float64)
+                if hasattr(trackball, "_n_target"):
+                    trackball._n_target = np.asarray(lookat, dtype=np.float64)
+
+    def _draw_eval_debug_vectors(self) -> None:
+        """評価時に目標速度・実測速度・接地反力・外乱ベクトルを 3D 矢印で可視化する．"""
+        if not self._is_env_mode:
+            return
+
+        self._scene.clear_debug_objects()
+
+        target_env = self.camera_env_idx
+        envs_offset = np.zeros(3, dtype=np.float64)
+        if hasattr(self._scene, "envs_offset") and self._scene.envs_offset is not None:
+            if target_env < len(self._scene.envs_offset):
+                envs_offset = np.asarray(self._scene.envs_offset[target_env], dtype=np.float64)
+        ox, oy, oz = float(envs_offset[0]), float(envs_offset[1]), float(envs_offset[2])
+
+        base_pos0 = self._entity.get_pos()[target_env]
+        base_quat0 = self._entity.get_quat()[target_env : target_env + 1]
+        base_vel0 = self._entity.get_vel()[target_env]
+        links_pos0 = self._entity.get_links_pos()[target_env]
+        contact_forces0 = self._entity.get_links_net_contact_force()[target_env]
+
+        yaw0 = float(quat_to_rpy(base_quat0)[0, 2].item())
+        cos_y = math.cos(yaw0)
+        sin_y = math.sin(yaw0)
+
+        # 1. 目標速度ベクトル（緑）: ボディ局所コマンド [vx*, vy*] をワールド座標へ変換
+        cmd0 = self.commands[target_env]
+        cmd_vx_w = cos_y * float(cmd0[0].item()) - sin_y * float(cmd0[1].item())
+        cmd_vy_w = sin_y * float(cmd0[0].item()) + cos_y * float(cmd0[1].item())
+        vel_scale = 0.8
+        target_vec = (cmd_vx_w * vel_scale, cmd_vy_w * vel_scale, 0.0)
+        if math.hypot(target_vec[0], target_vec[1]) > 0.02:
+            origin_t = (
+                float(base_pos0[0].item()) + ox,
+                float(base_pos0[1].item()) + oy,
+                float(base_pos0[2].item()) + 0.52 + oz,
+            )
+            self._scene.draw_debug_arrow(pos=origin_t, vec=target_vec, radius=0.015, color=(0.1, 0.95, 0.2, 0.95))
+
+        # 旋回指令がある場合は骨盤前縁に接線方向矢印を描画（黄緑）
+        cmd_wz = float(cmd0[2].item())
+        if abs(cmd_wz) > 0.05:
+            turn_origin = (
+                float(base_pos0[0].item()) + 0.18 * cos_y + ox,
+                float(base_pos0[1].item()) + 0.18 * sin_y + oy,
+                float(base_pos0[2].item()) + 0.12 + oz,
+            )
+            turn_vec = (-sin_y * cmd_wz * 0.5, cos_y * cmd_wz * 0.5, 0.0)
+            self._scene.draw_debug_arrow(pos=turn_origin, vec=turn_vec, radius=0.012, color=(0.6, 1.0, 0.1, 0.95))
+
+        # 2. 実測速度ベクトル（シアン/青）
+        meas_vec = (float(base_vel0[0].item()) * vel_scale, float(base_vel0[1].item()) * vel_scale, 0.0)
+        if math.hypot(meas_vec[0], meas_vec[1]) > 0.02:
+            origin_m = (
+                float(base_pos0[0].item()) + ox,
+                float(base_pos0[1].item()) + oy,
+                float(base_pos0[2].item()) + 0.56 + oz,
+            )
+            self._scene.draw_debug_arrow(pos=origin_m, vec=meas_vec, radius=0.012, color=(0.1, 0.6, 1.0, 0.95))
+
+        # 3. 左右足の 3D 接地反力ベクトル（体重 276.5 N = 0.7 m，許容上限超えは赤色で警告）
+        force_scale = 0.7 / 276.5
+        max_cf = float(self.reward_weights.get("max_contact_force", 360.0))
+        for foot_idx in (self._left_foot_idx, self._right_foot_idx):
+            f_vec_t = contact_forces0[foot_idx]
+            f_norm = float(torch.norm(f_vec_t).item())
+            if f_norm > 5.0:
+                vis_len = min(f_norm * force_scale, 1.8)
+                ratio = vis_len / f_norm
+                f_arrow = (
+                    float(f_vec_t[0].item()) * ratio,
+                    float(f_vec_t[1].item()) * ratio,
+                    float(f_vec_t[2].item()) * ratio,
+                )
+                foot_p = links_pos0[foot_idx]
+                f_origin = (
+                    float(foot_p[0].item()) + ox,
+                    float(foot_p[1].item()) + oy,
+                    float(foot_p[2].item()) - 0.02 + oz,
+                )
+                f_color = (1.0, 0.1, 0.1, 0.95) if f_norm > max_cf else (1.0, 0.65, 0.0, 0.9)
+                self._scene.draw_debug_arrow(pos=f_origin, vec=f_arrow, radius=0.012, color=f_color)
+
+        # 4. 外乱プッシュ外力方向ベクトル（マゼンタ）
+        if float(self.push_vis_timer[target_env].item()) > 0.0:
+            pv = self.last_push_vel[target_env]
+            push_vec = (float(pv[0].item()) * 1.5, float(pv[1].item()) * 1.5, 0.0)
+            if math.hypot(push_vec[0], push_vec[1]) > 0.02:
+                p_origin = (
+                    float(base_pos0[0].item()) + ox,
+                    float(base_pos0[1].item()) + oy,
+                    float(base_pos0[2].item()) + 0.15 + oz,
+                )
+                self._scene.draw_debug_arrow(pos=p_origin, vec=push_vec, radius=0.018, color=(1.0, 0.1, 0.9, 0.95))
+
+    def set_default_posture(
+        self,
+        envs_idx: int | list[int] | torch.Tensor | None = None,
+        zero_velocity: bool = True,
+    ) -> None:
+        """ノミナル初期立位姿勢（qpos）をロボットエンティティに適用する．"""
+        if not self._is_setup or self._default_dof_pos is None:
+            raise RuntimeError("Robot joints are not set up yet. Call setup_dofs() after scene.build().")
+
+        self._entity.set_dofs_position(
+            self._default_dof_pos,
+            dofs_idx_local=self._motor_dofs,
+            envs_idx=envs_idx,
+        )
+        if zero_velocity:
+            self._entity.zero_all_dofs_velocity(envs_idx=envs_idx)
+
+    def set_pos(
+        self,
+        pos: tuple[float, float, float] | list[float] | torch.Tensor,
+        envs_idx: int | list[int] | torch.Tensor | None = None,
+    ) -> None:
+        """ベースリンクのワールド位置 (x, y, z) [m] を設定する．"""
+        self._entity.set_pos(pos, envs_idx=envs_idx)
+
+    def set_quat(
+        self,
+        quat: tuple[float, float, float, float] | list[float] | torch.Tensor,
+        envs_idx: int | list[int] | torch.Tensor | None = None,
+    ) -> None:
+        """ベースリンクのワールド姿勢クォータニオン (w, x, y, z) を設定する．"""
+        self._entity.set_quat(quat, envs_idx=envs_idx)
+
+    def control_dofs_position(
+        self,
+        target_dof_pos: torch.Tensor,
+        envs_idx: int | list[int] | torch.Tensor | None = None,
+    ) -> None:
+        """可動モータ関節に対する目標関節角指令 [rad] を発行する（PD 位置制御）．"""
+        if not self._is_setup:
+            raise RuntimeError("Robot joints are not set up yet. Call setup_dofs() after scene.build().")
+        self._entity.control_dofs_position(
+            target_dof_pos,
+            dofs_idx_local=self._motor_dofs,
+            envs_idx=envs_idx,
+        )
+
+    def get_dof_pos(self, envs_idx: int | list[int] | torch.Tensor | None = None) -> torch.Tensor:
+        """26 個の可動モータ関節角 [rad] を取得する．"""
+        all_dof_pos = self._entity.get_dofs_position(envs_idx=envs_idx)
+        return all_dof_pos[..., self._motor_dofs]
+
+    def get_dof_vel(self, envs_idx: int | list[int] | torch.Tensor | None = None) -> torch.Tensor:
+        """26 個の可動モータ関節角速度 [rad/s] を取得する．"""
+        all_dof_vel = self._entity.get_dofs_velocity(envs_idx=envs_idx)
+        return all_dof_vel[..., self._motor_dofs]
+
+    def get_base_pos(self, envs_idx: int | list[int] | torch.Tensor | None = None) -> torch.Tensor:
+        """ベースリンクのワールド位置 (x, y, z) [m] を取得する．"""
+        return self._entity.get_pos(envs_idx=envs_idx)
+
+    def get_base_quat(self, envs_idx: int | list[int] | torch.Tensor | None = None) -> torch.Tensor:
+        """ベースリンクのワールド姿勢クォータニオン (w, x, y, z) を取得する．"""
+        return self._entity.get_quat(envs_idx=envs_idx)
+
+    # =========================================================================
+    # rsl_rl.env.VecEnv 実装メソッド
+    # =========================================================================
+
+    def get_observations(self) -> TensorDict:
+        """現在の観測履歴を格納した TensorDict を返す．"""
+        return TensorDict({"policy": self.obs_history_buf.view(self.num_envs, -1)}, batch_size=[self.num_envs])
+
+    def step(
+        self, actions: torch.Tensor
+    ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """アクションを適用してシミュレーションを進め，観測，報酬，終了フラグ，付加情報を返す．"""
+        # PPO 探索時の過度なハードクリップによる勾配消失を防ぐため緩やかな安全域（[-10, 10]）と物理可動域で制約
+        self.actions = torch.clamp(actions.to(self.device), -10.0, 10.0)
+
+        # 関節グループ別アクションスケーリング: target = default + action_scales * action
+        target_dof_pos = self.default_dof_pos.unsqueeze(0) + self.action_scales.unsqueeze(0) * self.actions
+        if self._dof_lower_limits is not None and self._dof_upper_limits is not None:
+            target_dof_pos = torch.clamp(
+                target_dof_pos,
+                min=self._dof_lower_limits.unsqueeze(0),
+                max=self._dof_upper_limits.unsqueeze(0),
+            )
+
+        # 物理シミュレーションステップ（Decimation 分進行）
+        for sub_idx in range(self.decimation):
+            self.control_dofs_position(target_dof_pos)
+            if self.enable_debug_vectors and sub_idx == self.decimation - 1:
+                self._draw_eval_debug_vectors()
+            self._scene.step()
+
+        # 録画中であれば現在のポリシー周期ステップのカメラフレームをレンダリング
+        self.render_camera()
+
+        self.common_step_counter += 1
+        self.episode_length_buf += 1
+        self.command_time += self.dt
+
+        # ロボット状態の取得
+        self.base_pos = self.get_base_pos()
+        self.base_quat = self.get_base_quat()
+        self.base_lin_vel = self._entity.get_vel()
+        self.base_ang_vel = self._entity.get_ang()
+
+        all_dof_pos = self._entity.get_dofs_position()
+        all_dof_vel = self._entity.get_dofs_velocity()
+        all_dof_forces = self._entity.get_dofs_force()
+        self.dof_pos = all_dof_pos[:, self._motor_dofs]
+        self.dof_vel = all_dof_vel[:, self._motor_dofs]
+        self.dof_torques = all_dof_forces[:, self._motor_dofs]
+
+        all_links_pos = self._entity.get_links_pos()
+        all_links_quat = self._entity.get_links_quat()
+        all_links_vel = self._entity.get_links_vel()
+        all_links_ang = self._entity.get_links_ang()
+        all_contact_forces = self._entity.get_links_net_contact_force()
+
+        if self._torso_idx >= 0:
+            self.torso_quat = all_links_quat[:, self._torso_idx, :]
+            self.torso_ang_vel = all_links_ang[:, self._torso_idx, :]
+        else:
+            self.torso_quat = self.base_quat
+            self.torso_ang_vel = self.base_ang_vel
+
+        foot_indices = [self._left_foot_idx, self._right_foot_idx]
+        self.feet_pos = all_links_pos[:, foot_indices, :]
+        self.feet_quat = all_links_quat[:, foot_indices, :]
+        self.feet_vel = all_links_vel[:, foot_indices, :]
+        self.feet_ang_vel = all_links_ang[:, foot_indices, :]
+        self.feet_contact_forces = all_contact_forces[:, foot_indices, :]
+        self.feet_contact = self.feet_contact_forces[:, :, 2] > 5.0
+
+        # リセットおよび外乱印加の「前」に純粋な局所速度・姿勢・関節偏差・生体力学テレメトリを extras へ保存
+        base_lin_vel_local = quat_rotate_inverse(self.base_quat, self.base_lin_vel)
+        base_ang_vel_local = quat_rotate_inverse(self.base_quat, self.base_ang_vel)
+        feet_diff_local = quat_rotate_inverse(self.base_quat, self.feet_pos[:, 0, :] - self.feet_pos[:, 1, :])
+        if self._terrain is not None:
+            f_terr_z = torch.stack(
+                [
+                    self._terrain.get_heights(self.feet_pos[:, 0, :2]),
+                    self._terrain.get_heights(self.feet_pos[:, 1, :2]),
+                ],
+                dim=1,
+            )
+        else:
+            f_terr_z = 0.0
+        feet_clear_z = (self.feet_pos[:, :, 2] - f_terr_z) - self.foot_height_offset
+        foot_rpy_l = quat_to_rpy(self.feet_quat[:, 0, :])
+        foot_rpy_r = quat_to_rpy(self.feet_quat[:, 1, :])
+        tilt_l_deg = torch.sqrt(torch.square(foot_rpy_l[:, 0]) + torch.square(foot_rpy_l[:, 1])) * (180.0 / math.pi)
+        tilt_r_deg = torch.sqrt(torch.square(foot_rpy_r[:, 0]) + torch.square(foot_rpy_r[:, 1])) * (180.0 / math.pi)
+
+        self.extras["cmd_vel"] = self.commands.clone()
+        self.extras["base_lin_vel_local"] = base_lin_vel_local
+        self.extras["base_ang_vel_local"] = base_ang_vel_local
+        self.extras["base_rpy_deg"] = quat_to_rpy(self.base_quat) * (180.0 / math.pi)
+        self.extras["torso_rpy_deg"] = quat_to_rpy(self.torso_quat) * (180.0 / math.pi)
+        self.extras["dof_pos"] = self.dof_pos.clone()
+        self.extras["dof_vel"] = self.dof_vel.clone()
+        self.extras["dof_pos_err"] = self.dof_pos - self.default_dof_pos.unsqueeze(0)
+        self.extras["feet_diff_local"] = feet_diff_local
+        self.extras["feet_clear_z"] = feet_clear_z
+        self.extras["foot_tilt_deg"] = 0.5 * (tilt_l_deg + tilt_r_deg)
+        self.extras["feet_contact_force_norm"] = torch.norm(self.feet_contact_forces, dim=-1)
+
+        # 歩行クロック位相の更新（真の外乱イベント発生中の静止時のみ動的に位相を回し，通常静止は自己誘発を禁止）
+        lin_vel_xy_sq = torch.sum(torch.square(base_lin_vel_local[:, :2]), dim=1)
+        is_pushed_stand = self.is_standing & (self.push_recovery_timer > 0.0) & (lin_vel_xy_sq > 0.01)
+        active_step = ((~self.is_standing) | is_pushed_stand).float()
+        self.gait_phase = (self.gait_phase + 2.0 * math.pi * self.gait_freq * self.dt * active_step) % (2.0 * math.pi)
+        self.gait_phase = torch.where(active_step > 0.5, self.gait_phase, torch.zeros_like(self.gait_phase))
+
+        # コマンド再サンプリング
+        resample_env_ids = torch.nonzero(self.command_time >= self.resampling_time_s).squeeze(-1)
+        if len(resample_env_ids) > 0:
+            self._resample_commands(resample_env_ids)
+            self.command_time[resample_env_ids] = 0.0
+
+        # 観測ベクトルの更新
+        self._update_observations()
+
+        # 終了判定と報酬計算（外乱プッシュによる報酬汚染を防ぐため，外乱印加前に報酬を計算）
+        self._check_termination()
+        self._compute_rewards()
+
+        # 外乱リカバリー・可視化タイマーの減衰更新
+        self.push_recovery_timer = torch.clamp(self.push_recovery_timer - self.dt, min=0.0)
+        self.push_vis_timer = torch.clamp(self.push_vis_timer - self.dt, min=0.0)
+
+        # 報酬計算の「後」に環境別分散インパルス外乱プッシュを実行し，対象環境の最新観測を即時同期
+        push_env_ids = torch.nonzero(
+            (self.episode_length_buf % self.push_interval_steps == 0) & (self.episode_length_buf > 0)
+        ).squeeze(-1)
+        if push_env_ids.numel() > 0:
+            if self._push_robots(push_env_ids):
+                updated_obs = self._compute_single_obs()
+                self.obs_history_buf[push_env_ids, -1, :] = updated_obs[push_env_ids]
+
+        # ドメインランダマイゼーションの定期更新
+        if self.common_step_counter % self.push_interval_steps == 0:
+            self._apply_domain_randomization()
+
+        resets_to_return = self.reset_buf.clone()
+
+        # 滞空時間および接地履歴の更新（報酬計算後に現フレーム接地状態を保存）
+        contact_filt = self.feet_contact | self.last_contacts
+        self.feet_air_time = torch.where(contact_filt, torch.zeros_like(self.feet_air_time), self.feet_air_time)
+        self.last_contacts.copy_(self.feet_contact)
+
+        # 終了した環境の自動リセット
+        env_ids_to_reset = torch.nonzero(self.reset_buf).squeeze(-1)
+        if len(env_ids_to_reset) > 0:
+            self.reset_idx(env_ids_to_reset)
+
+        self.last_last_actions.copy_(self.last_actions)
+        self.last_actions.copy_(self.actions)
+        self.last_dof_vel.copy_(self.dof_vel)
+
+        return self.get_observations(), self.rew_buf, resets_to_return, self.extras
+
+    def reset(self) -> TensorDict:
+        """全並列環境を初期化して観測を返す．"""
+        all_envs = torch.arange(self.num_envs, device=self.device)
+        self.reset_idx(all_envs)
+        return self.get_observations()
+
+    def reset_idx(self, env_ids: torch.Tensor) -> None:
+        """指定した環境インデックス群を初期化し，すべての状態バッファを完全同期する．"""
+        if len(env_ids) == 0:
+            return
+
+        n = len(env_ids)
+
+        # エピソード開始時のドメインランダマイゼーション適用
+        self._apply_domain_randomization()
+
+        # 初期スポーン位置の設定（MJCF 既定値 0.735 m に自動追従）
+        spawn_z = float(self._spawn_pos[2])
+        if self._terrain is not None:
+            spawn_positions = self._terrain.sample_spawn_positions(num_envs=n, z_offset=spawn_z, device=self.device)
+        else:
+            spawn_positions = (
+                torch.tensor([self._spawn_pos[0], self._spawn_pos[1], spawn_z], device=self.device, dtype=torch.float32)
+                .unsqueeze(0)
+                .repeat(n, 1)
+            )
+        self.set_pos(spawn_positions, envs_idx=env_ids)
+
+        default_quat = (
+            torch.tensor(self._spawn_quat, device=self.device, dtype=torch.float32).unsqueeze(0).repeat(n, 1)
+        )
+        self.set_quat(default_quat, envs_idx=env_ids)
+
+        # ノミナル初期姿勢（qpos）の適用と速度ゼロ化
+        self.set_default_posture(envs_idx=env_ids, zero_velocity=True)
+
+        # 状態バッファの完全同期（観測履歴への転倒状態混入を根絶）
+        self.base_pos[env_ids] = spawn_positions
+        self.base_quat[env_ids] = default_quat
+        self.base_lin_vel[env_ids] = 0.0
+        self.base_ang_vel[env_ids] = 0.0
+        self.torso_quat[env_ids] = default_quat
+        self.torso_ang_vel[env_ids] = 0.0
+        self.dof_pos[env_ids] = self.default_dof_pos
+        self.dof_vel[env_ids] = 0.0
+        self.last_dof_vel[env_ids] = 0.0
+        self.dof_torques[env_ids] = 0.0
+
+        # 足部初期位置・速度・接地状態・滞空時間の同期（MJCF 足部基準オフセット）
+        foot_z = spawn_positions[:, 2] - spawn_z + self.foot_height_offset
+        half_foot_y = 0.5 * float(self.nominal_feet_distance)
+        self.feet_pos[env_ids, 0, 0] = spawn_positions[:, 0] - 0.0017
+        self.feet_pos[env_ids, 0, 1] = spawn_positions[:, 1] + half_foot_y
+        self.feet_pos[env_ids, 0, 2] = foot_z
+        self.feet_pos[env_ids, 1, 0] = spawn_positions[:, 0] - 0.0017
+        self.feet_pos[env_ids, 1, 1] = spawn_positions[:, 1] - half_foot_y
+        self.feet_pos[env_ids, 1, 2] = foot_z
+        self.feet_quat[env_ids] = default_quat.unsqueeze(1)
+        self.feet_vel[env_ids] = 0.0
+        self.feet_ang_vel[env_ids] = 0.0
+        self.feet_contact_forces[env_ids] = 0.0
+        self.feet_contact[env_ids] = True
+        self.last_contacts[env_ids] = True
+        self.feet_air_time[env_ids] = 0.0
+        self.push_recovery_timer[env_ids] = 0.0
+        self.push_vis_timer[env_ids] = 0.0
+        self.last_push_vel[env_ids] = 0.0
+
+        # アクションおよびエピソード管理バッファのリセット
+        self.actions[env_ids] = 0.0
+        self.last_actions[env_ids] = 0.0
+        self.last_last_actions[env_ids] = 0.0
+        self.episode_length_buf[env_ids] = 0
+        self.command_time[env_ids] = 0.0
+        self.reset_buf[env_ids] = False
+        self.timeout_buf[env_ids] = False
+        self.fall_down_buf[env_ids] = False
+        self.excess_tilt_buf[env_ids] = False
+
+        # コマンドと歩行位相のサンプリング（静止環境では位相を 0 に統一）
+        self._resample_commands(env_ids)
+        random_phase = torch.where(
+            torch.rand(n, device=self.device) > 0.5,
+            torch.zeros(n, device=self.device),
+            torch.full((n,), math.pi, device=self.device),
+        )
+        self.gait_phase[env_ids] = torch.where(
+            self.is_standing[env_ids],
+            torch.zeros(n, device=self.device),
+            random_phase,
+        )
+
+        # 同期済みの初期状態から初期観測を計算し，履歴バッファ全体を満たす
+        single_obs = self._compute_single_obs()
+        for h in range(self.history_len):
+            self.obs_history_buf[env_ids, h, :] = single_obs[env_ids]
+
+    def _resample_commands(self, env_ids: torch.Tensor) -> None:
+        """速度目標コマンド (vx, vy, wz) を 6 モード（静止・前進・後退・横歩き・旋回・全方位）別に更新する．"""
+        if len(env_ids) == 0:
+            return
+
+        if self._fixed_command is not None:
+            self.commands[env_ids, :] = self._fixed_command.unsqueeze(0)
+            cmd_norm = float(torch.norm(self._fixed_command).item())
+            self.is_standing[env_ids] = cmd_norm < 1e-3
+            return
+
+        n = len(env_ids)
+        u = torch.rand(n, device=self.device)
+
+        p1 = self.standing_prob
+        p2 = p1 + self.forward_prob
+        p3 = p2 + self.backward_prob
+        p4 = p3 + self.lateral_prob
+        p5 = p4 + self.turn_prob
+
+        stand_mask = u < p1
+        fwd_mask = (u >= p1) & (u < p2)
+        bwd_mask = (u >= p2) & (u < p3)
+        lat_mask = (u >= p3) & (u < p4)
+        turn_mask = (u >= p4) & (u < p5)
+        omni_mask = u >= p5
+
+        min_x, max_x = self.command_ranges["lin_vel_x"]
+        min_y, max_y = self.command_ranges["lin_vel_y"]
+        min_w, max_w = self.command_ranges["ang_vel_yaw"]
+
+        vx = torch.zeros(n, device=self.device, dtype=torch.float32)
+        vy = torch.zeros(n, device=self.device, dtype=torch.float32)
+        wz = torch.zeros(n, device=self.device, dtype=torch.float32)
+
+        # モード 2: 純粋前進歩行 (vx in [0.20, min(0.80, max_x)], vy = 0, wz = 0)
+        fwd_max = min(0.80, float(max_x))
+        vx_fwd = 0.20 + torch.rand(n, device=self.device) * max(0.05, fwd_max - 0.20)
+        vx = torch.where(fwd_mask, vx_fwd, vx)
+
+        # モード 3: 純粋後退歩行 (vx in [max(-0.50, min_x), -0.20], vy = 0, wz = 0)
+        bwd_min = max(-0.50, float(min_x))
+        vx_bwd = bwd_min + torch.rand(n, device=self.device) * max(0.05, -0.20 - bwd_min)
+        vx = torch.where(bwd_mask, vx_bwd, vx)
+
+        # モード 4: 純粋横歩き並進 (vx = 0, |vy| in [0.15, min(0.35, max_y)], wz = 0)
+        lat_max = min(0.35, float(max_y))
+        lat_mag = 0.15 + torch.rand(n, device=self.device) * max(0.05, lat_max - 0.15)
+        lat_sign = torch.where(torch.rand(n, device=self.device) > 0.5, 1.0, -1.0)
+        vy = torch.where(lat_mask, lat_sign * lat_mag, vy)
+
+        # モード 5: 純粋その場旋回 (vx = 0, vy = 0, |wz| in [0.25, min(0.75, max_w)])
+        turn_max = min(0.75, float(max_w))
+        turn_mag = 0.25 + torch.rand(n, device=self.device) * max(0.05, turn_max - 0.25)
+        turn_sign = torch.where(torch.rand(n, device=self.device) > 0.5, 1.0, -1.0)
+        wz = torch.where(turn_mask, turn_sign * turn_mag, wz)
+
+        # モード 6: 複合全方位歩行
+        vx_omni = min_x + torch.rand(n, device=self.device) * (max_x - min_x)
+        vy_omni = min_y + torch.rand(n, device=self.device) * (max_y - min_y)
+        wz_omni = min_w + torch.rand(n, device=self.device) * (max_w - min_w)
+        vx_omni = torch.where(torch.abs(vx_omni) < self.deadband_lin_vel_x, torch.zeros_like(vx_omni), vx_omni)
+        vy_omni = torch.where(torch.abs(vy_omni) < self.deadband_lin_vel_y, torch.zeros_like(vy_omni), vy_omni)
+        wz_omni = torch.where(torch.abs(wz_omni) < self.deadband_ang_vel_yaw, torch.zeros_like(wz_omni), wz_omni)
+
+        vx = torch.where(omni_mask, vx_omni, vx)
+        vy = torch.where(omni_mask, vy_omni, vy)
+        wz = torch.where(omni_mask, wz_omni, wz)
+
+        # 静止マスクまたは全成分ゼロの場合は完全静止コマンドに設定
+        cmd_norm = torch.sqrt(vx**2 + vy**2 + wz**2)
+        is_stand_cmd = stand_mask | (cmd_norm < 1e-3)
+
+        vx = torch.where(is_stand_cmd, torch.zeros_like(vx), vx)
+        vy = torch.where(is_stand_cmd, torch.zeros_like(vy), vy)
+        wz = torch.where(is_stand_cmd, torch.zeros_like(wz), wz)
+
+        self.commands[env_ids, 0] = vx
+        self.commands[env_ids, 1] = vy
+        self.commands[env_ids, 2] = wz
+        self.is_standing[env_ids] = is_stand_cmd
+
+    def _compute_single_obs(self) -> torch.Tensor:
+        """現在の 1 フレーム分の観測テンソル（16 + 3 * num_actions 次元）を計算する．"""
+        base_lin_vel_local = quat_rotate_inverse(self.base_quat, self.base_lin_vel)
+        base_ang_vel_local = quat_rotate_inverse(self.base_quat, self.base_ang_vel)
+        projected_gravity = get_gravity_orientation(self.base_quat)
+        dof_pos_err = self.dof_pos - self.default_dof_pos.unsqueeze(0)
+
+        # 歩行クロック（通常静止時は [0, 1, 0, 1] として両足支持を明示し，真の外乱ステップ時のみ位相クロックを出力）
+        lin_vel_xy_sq = torch.sum(torch.square(base_lin_vel_local[:, :2]), dim=1)
+        is_pushed_stand = self.is_standing & (self.push_recovery_timer > 0.0) & (lin_vel_xy_sq > 0.01)
+        active_step_bool = (~self.is_standing) | is_pushed_stand
+        active_mask = active_step_bool.float().unsqueeze(-1)
+        sin_l = torch.sin(self.gait_phase).unsqueeze(-1) * active_mask
+        cos_l = torch.where(
+            active_step_bool.unsqueeze(-1),
+            torch.cos(self.gait_phase).unsqueeze(-1),
+            torch.ones_like(sin_l),
+        )
+        sin_r = torch.sin(self.gait_phase + math.pi).unsqueeze(-1) * active_mask
+        cos_r = torch.where(
+            active_step_bool.unsqueeze(-1),
+            torch.cos(self.gait_phase + math.pi).unsqueeze(-1),
+            torch.ones_like(sin_r),
+        )
+        clock = torch.cat([sin_l, cos_l, sin_r, cos_r], dim=-1)
+
+        obs = torch.cat(
+            [
+                self.commands * float(self.obs_scales.get("commands", 1.0)),
+                projected_gravity,
+                base_ang_vel_local * float(self.obs_scales.get("ang_vel", 0.25)),
+                base_lin_vel_local * float(self.obs_scales.get("lin_vel", 2.0)),
+                dof_pos_err * float(self.obs_scales.get("dof_pos", 1.0)),
+                self.dof_vel * float(self.obs_scales.get("dof_vel", 0.05)),
+                self.actions,
+                clock,
+            ],
+            dim=-1,
+        )
+        return obs
+
+    def _update_observations(self) -> None:
+        """最新の観測を履歴バッファにプッシュする．"""
+        single_obs = self._compute_single_obs()
+        self.obs_history_buf = torch.roll(self.obs_history_buf, shifts=-1, dims=1)
+        self.obs_history_buf[:, -1, :] = single_obs
+
+    def _compute_rewards(self) -> None:
+        """Phase 2.11: Unitree-R1-Flat 準拠の報酬群（torso_link 直接姿勢制御・variable_posture・dt スケーリング）を計算する．"""
+        w = self.reward_weights
+        base_lin_vel_local = quat_rotate_inverse(self.base_quat, self.base_lin_vel)
+        base_ang_vel_local = quat_rotate_inverse(self.base_quat, self.base_ang_vel)
+
+        lin_vel_xy_sq = torch.sum(torch.square(base_lin_vel_local[:, :2]), dim=1)
+        is_pushed_stand = self.is_standing & (self.push_recovery_timer > 0.0) & (lin_vel_xy_sq > 0.01)
+        total_cmd = torch.norm(self.commands[:, :2], dim=1) + torch.abs(self.commands[:, 2])
+        active_bool = (total_cmd > self.gait_cmd_threshold) | is_pushed_stand
+        active_float = active_bool.float()
+        stand_float = (~active_bool).float()
+
+        # 1. コマンド追従報酬（track_linear_velocity / track_angular_velocity）
+        xy_vel_err = torch.sum(torch.square(self.commands[:, :2] - base_lin_vel_local[:, :2]), dim=1)
+        z_vel_err = torch.square(base_lin_vel_local[:, 2])
+        r_track_lin = torch.exp(-(xy_vel_err + 2.0 * z_vel_err) / 0.25)
+
+        wz_err = torch.square(self.commands[:, 2] - base_ang_vel_local[:, 2])
+        wxy_err = torch.sum(torch.square(base_ang_vel_local[:, :2]), dim=1)
+        r_track_ang = torch.exp(-(wz_err + 0.05 * wxy_err) / 0.5)
+
+        # 2. 速度領域別ガウス姿勢報酬（variable_posture: 静止時は全関節 0.05 rad で厳格維持）
+        dof_err = self.dof_pos - self.default_dof_pos.unsqueeze(0)
+        standing_mask = ((total_cmd < self.walking_threshold) & (~is_pushed_stand)).float()
+        running_mask = ((total_cmd >= self.running_threshold) & (~is_pushed_stand)).float()
+        walking_mask = 1.0 - standing_mask - running_mask
+
+        assert self._pose_std_standing is not None
+        assert self._pose_std_walking is not None
+        assert self._pose_std_running is not None
+        pose_std = (
+            self._pose_std_standing.unsqueeze(0) * standing_mask.unsqueeze(1)
+            + self._pose_std_walking.unsqueeze(0) * walking_mask.unsqueeze(1)
+            + self._pose_std_running.unsqueeze(0) * running_mask.unsqueeze(1)
+        )
+        r_pose = torch.exp(-torch.mean(torch.square(dof_err) / torch.square(pose_std), dim=1))
+
+        # 3. 二足歩容タイミング整合（foot_gait: 周期 0.6s, duty 0.56）
+        phase_l = (self.gait_phase / (2.0 * math.pi)) % 1.0
+        phase_r = (phase_l + 0.5) % 1.0
+        stance_l = phase_l < self.gait_duty_threshold
+        stance_r = phase_r < self.gait_duty_threshold
+        r_foot_gait = (
+            0.5
+            * ((stance_l == self.feet_contact[:, 0]).float() + (stance_r == self.feet_contact[:, 1]).float())
+            * active_float
+        )
+
+        # 4. 生存ボーナスと転倒終了判定フラグ
+        is_fallen = (self.fall_down_buf | self.excess_tilt_buf).float()
+        r_alive = 1.0 - is_fallen
+
+        # 5. torso_link 直接姿勢・角速度ペナルティ（上半身傾斜・揺動の根本抑止）+ pelvis 補助垂直維持
+        torso_proj_g = get_gravity_orientation(self.torso_quat)
+        p_body_orientation = torch.sum(torch.square(torso_proj_g[:, :2]), dim=1)
+        pelvis_proj_g = get_gravity_orientation(self.base_quat)
+        p_pelvis_orientation = torch.sum(torch.square(pelvis_proj_g[:, :2]), dim=1)
+        p_body_ang_vel = torch.sum(torch.square(self.torso_ang_vel[:, :2]), dim=1)
+
+        # 6. 静止時関節偏差ペナルティ（stand_still）
+        p_stand_still = torch.sum(torch.square(dof_err), dim=1) * stand_float
+
+        # 7. 足底クリアランス・スリップ・着地衝撃緩和（Unitree-R1-Flat 準拠）
+        if self._terrain is not None:
+            foot_terrain_z_l = self._terrain.get_heights(self.feet_pos[:, 0, :2])
+            foot_terrain_z_r = self._terrain.get_heights(self.feet_pos[:, 1, :2])
+            foot_terrain_z = torch.stack([foot_terrain_z_l, foot_terrain_z_r], dim=1)
+        else:
+            foot_terrain_z = 0.0
+        feet_clear_z = (self.feet_pos[:, :, 2] - foot_terrain_z) - self.foot_height_offset
+        feet_vel_xy = self.feet_vel[:, :, :2]
+        feet_vel_xy_norm = torch.norm(feet_vel_xy, dim=-1)
+        p_foot_clearance = (
+            torch.sum(torch.abs(feet_clear_z - self.swing_height) * feet_vel_xy_norm, dim=1) * active_float
+        )
+
+        feet_vel_xy_sq = torch.sum(torch.square(feet_vel_xy), dim=-1)
+        p_foot_slip = torch.sum(feet_vel_xy_sq * self.feet_contact.float(), dim=1) * active_float
+
+        first_contact = self.feet_contact & (~self.last_contacts)
+        foot_force_norm = torch.norm(self.feet_contact_forces, dim=-1)
+        p_soft_landing = torch.sum(foot_force_norm * first_contact.float(), dim=1) * active_float
+
+        # 8. 制御滑らかさ・物理可動域・ベース高さ・左右足間幅の正則化
+        p_action_rate = torch.sum(torch.square(self.actions - self.last_actions), dim=1)
+        dof_acc = (self.dof_vel - self.last_dof_vel) / self.dt
+        p_joint_acc = torch.sum(torch.square(dof_acc), dim=1)
+        p_joint_torques = torch.sum(torch.square(self.dof_torques), dim=1)
+
+        if self._dof_soft_lower_limits is not None and self._dof_soft_upper_limits is not None:
+            out_low = torch.clamp(-(self.dof_pos - self._dof_soft_lower_limits.unsqueeze(0)), min=0.0)
+            out_high = torch.clamp(self.dof_pos - self._dof_soft_upper_limits.unsqueeze(0), min=0.0)
+            p_joint_pos_limits = torch.sum(out_low + out_high, dim=1)
+        else:
+            p_joint_pos_limits = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+
+        terrain_z = self._terrain.get_heights(self.base_pos[:, :2]) if self._terrain is not None else 0.0
+        base_h = self.base_pos[:, 2] - terrain_z
+        p_base_height = torch.square(base_h - self.nominal_base_height)
+
+        feet_diff_local = quat_rotate_inverse(self.base_quat, self.feet_pos[:, 0, :] - self.feet_pos[:, 1, :])
+        lat_dist = torch.abs(feet_diff_local[:, 1])
+        dist_under = torch.clamp(self.min_feet_distance - lat_dist, min=0.0)
+        p_feet_distance = torch.square(lat_dist - self.nominal_feet_distance) + 0.5 * torch.square(dist_under)
+
+        # 全報酬項目に dt (0.02s) を乗算し，エピソード累積価値関数スケールを適切化
+        step_reward = (
+            float(w.get("track_linear_velocity", 1.5)) * r_track_lin
+            + float(w.get("track_angular_velocity", 1.5)) * r_track_ang
+            + float(w.get("pose", 1.0)) * r_pose
+            + float(w.get("foot_gait", 0.5)) * r_foot_gait
+            + float(w.get("alive", 0.1)) * r_alive
+            + float(w.get("body_orientation_l2", -2.0)) * p_body_orientation
+            + float(w.get("pelvis_orientation_l2", -0.5)) * p_pelvis_orientation
+            + float(w.get("body_ang_vel", -0.05)) * p_body_ang_vel
+            + float(w.get("stand_still", -1.0)) * p_stand_still
+            + float(w.get("foot_clearance", -1.0)) * p_foot_clearance
+            + float(w.get("foot_slip", -0.25)) * p_foot_slip
+            + float(w.get("soft_landing", -0.001)) * p_soft_landing
+            + float(w.get("action_rate_l2", -0.05)) * p_action_rate
+            + float(w.get("joint_acc_l2", -2.5e-7)) * p_joint_acc
+            + float(w.get("joint_pos_limits", -10.0)) * p_joint_pos_limits
+            + float(w.get("joint_torques_l2", -1.0e-5)) * p_joint_torques
+            + float(w.get("base_height_l2", -2.0)) * p_base_height
+            + float(w.get("feet_distance", -0.5)) * p_feet_distance
+            + float(w.get("termination_penalty", -200.0)) * is_fallen
+        )
+        self.rew_buf = step_reward * self.dt
+
+    def _check_termination(self) -> None:
+        """転倒（骨盤および torso_link の高さ・傾斜角）およびタイムアウトの終了判定を行う．"""
+        min_height = float(self.term_cfg.get("min_base_height", 0.50))
+        max_roll = float(self.term_cfg.get("max_roll", 0.70))
+        max_pitch = float(self.term_cfg.get("max_pitch", 0.70))
+
+        terrain_z = self._terrain.get_heights(self.base_pos[:, :2]) if self._terrain is not None else 0.0
+        base_h = self.base_pos[:, 2] - terrain_z
+        fall_down = base_h < min_height
+
+        pelvis_rpy = quat_to_rpy(self.base_quat)
+        torso_rpy = quat_to_rpy(self.torso_quat)
+        excess_tilt = (
+            (torch.abs(pelvis_rpy[:, 0]) > max_roll)
+            | (torch.abs(pelvis_rpy[:, 1]) > max_pitch)
+            | (torch.abs(torso_rpy[:, 0]) > max_roll)
+            | (torch.abs(torso_rpy[:, 1]) > max_pitch)
+        )
+
+        self.fall_down_buf = fall_down
+        self.excess_tilt_buf = excess_tilt
+        self.timeout_buf = self.episode_length_buf >= self.max_episode_length
+        self.reset_buf = fall_down | excess_tilt | self.timeout_buf
+        self.extras["time_outs"] = self.timeout_buf.clone()
+        self.extras["fall_down"] = fall_down.clone()
+        self.extras["excess_tilt"] = excess_tilt.clone()
+
+
+# クラスエイリアス（ユーザー指定および拡張互換性確保）
+UnitreeR1_Env = UnitreeR1
+UnitreeR1Env = UnitreeR1

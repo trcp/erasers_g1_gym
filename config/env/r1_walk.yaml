@@ -1,0 +1,127 @@
+# Unitree R1 強化学習環境設定（Phase 2.11：Unitree-R1-Flat 公式仕様統合・MJCF 24-DOF）
+env_name: "r1_walk"
+num_envs: 4096
+env_spacing: [2.5, 2.5]
+episode_length_s: 20.0
+sim_dt: 0.005
+decimation: 4
+history_len: 5
+
+# 録画設定（record=True またはタスクの -r/--record 指定時に使用）
+record: false
+record_res: [1280, 720]
+record_pos: [2.2, -2.2, 1.35]
+record_lookat: [0.0, 0.0, 0.65]
+record_fov: 45
+record_follow: true
+
+# Genesis ログ出力制御
+genesis_logging_level: "warning"
+
+# 目標速度コマンド範囲・サンプリング確率（静止・前進・後退・横歩き・旋回・全方位の均衡混合）
+commands:
+  lin_vel_x: [-0.6, 1.0]
+  lin_vel_y: [-0.4, 0.4]
+  ang_vel_yaw: [-0.8, 0.8]
+  deadband_lin_vel_x: 0.12
+  deadband_lin_vel_y: 0.08
+  deadband_ang_vel_yaw: 0.08
+  standing_prob: 0.18
+  forward_prob: 0.22
+  backward_prob: 0.18
+  lateral_prob: 0.15
+  turn_prob: 0.15
+  omni_prob: 0.12
+  resampling_time_s: 8.0
+
+# 二足歩容・基準姿勢パラメータ（Unitree-R1-Flat 準拠）
+gait:
+  period: 0.6
+  frequency: 1.666667
+  duty_threshold: 0.56
+  command_threshold: 0.1
+  walking_threshold: 0.1
+  running_threshold: 1.5
+  swing_height: 0.10
+  nominal_base_height: 0.73
+  nominal_feet_distance: 0.164
+  feet_distance_range: [0.12, 0.24]
+  arm_swing_amp: 0.25
+
+# 観測スケーリング係数
+obs_scales:
+  commands: 1.0
+  lin_vel: 2.0
+  ang_vel: 0.25
+  dof_pos: 1.0
+  dof_vel: 0.05
+
+# ドメインランダマイゼーション設定
+domain_rand:
+  randomize_friction: true
+  friction_range: [0.4, 1.2]
+  randomize_pd_gains: true
+  kp_range: [0.9, 1.1]
+  kd_range: [0.9, 1.1]
+  push_robots: true
+  push_interval_s: 6.0
+  max_push_vel_xy: 0.35
+  push_recovery_duration_s: 1.8
+
+# 報酬ウェイト設定（Unitree-R1-Flat 準拠．実装側で全項に dt=0.02 を乗算し PPO スケールを安定化）
+rewards:
+  track_linear_velocity: 1.5
+  track_angular_velocity: 1.5
+  pose: 1.0
+  foot_gait: 0.5
+  alive: 0.1
+  body_orientation_l2: -2.0
+  pelvis_orientation_l2: -0.5
+  body_ang_vel: -0.05
+  stand_still: -1.0
+  foot_clearance: -1.0
+  foot_slip: -0.25
+  soft_landing: -0.001
+  action_rate_l2: -0.05
+  joint_acc_l2: -2.5e-7
+  joint_pos_limits: -10.0
+  joint_torques_l2: -1.0e-5
+  base_height_l2: -2.0
+  feet_distance: -0.5
+  termination_penalty: -200.0
+  # Unitree-R1-Flat 準拠の速度領域別ガウス姿勢許容標準偏差
+  pose_std_standing: 0.05
+  pose_std_walking:
+    hip_pitch: 0.5
+    hip_roll: 0.15
+    hip_yaw: 0.15
+    knee: 0.5
+    ankle_pitch: 0.15
+    ankle_roll: 0.10
+    waist_yaw: 0.15
+    waist_roll: 0.10
+    shoulder_pitch: 0.15
+    shoulder_roll: 0.10
+    shoulder_yaw: 0.10
+    elbow: 0.10
+    wrist_roll: 0.10
+  pose_std_running:
+    hip_pitch: 0.5
+    hip_roll: 0.25
+    hip_yaw: 0.25
+    knee: 0.5
+    ankle_pitch: 0.25
+    ankle_roll: 0.10
+    waist_yaw: 0.25
+    waist_roll: 0.10
+    shoulder_pitch: 0.25
+    shoulder_roll: 0.10
+    shoulder_yaw: 0.10
+    elbow: 0.10
+    wrist_roll: 0.10
+
+# 終了条件設定（Unitree-R1-Flat bad_orientation≈70° を踏まえ実用域に緩和し自殺ハッキングを抑制）
+termination:
+  min_base_height: 0.50
+  max_roll: 0.70
+  max_pitch: 0.70

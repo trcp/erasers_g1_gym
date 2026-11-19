@@ -21,6 +21,10 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Logs & Checkpoints
+logs/
+
 # pixi environments
 .pixi/*
 !.pixi/config.toml
