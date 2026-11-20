@@ -121,22 +121,35 @@
    ```
 
 1. 学習後の定量・動画検証（7 シナリオ一式）は以下のコマンドリファレンスで実施します．
-   ```bash
-   # 1. ランダムコマンド（複数並列評価）
-   pixi run python -m tasks.eval --num_envs 16 --camera_env 0 -r logs/eval_random.mp4
-   # 2. 前進歩行
-   pixi run python -m tasks.eval --command 0.6 0.0 0.0 -r logs/eval_forward.mp4
-   # 3. 後退歩行
-   pixi run python -m tasks.eval --command -0.4 0.0 0.0 -r logs/eval_backward.mp4
-   # 4. 横歩き
-   pixi run python -m tasks.eval --command 0.0 0.25 0.0 -r logs/eval_lateral.mp4
-   # 5. その場旋回
-   pixi run python -m tasks.eval --command 0.0 0.0 0.5 -r logs/eval_turn.mp4
-   # 6. 静止保持
-   pixi run python -m tasks.eval --command 0.0 0.0 0.0 -r logs/eval_stand.mp4
-   # 7. 外乱プッシュ復帰
-   pixi run python -m tasks.eval --command 0.0 0.0 0.0 --push --push_vel 0.35 --push_interval 3.0 -r logs/eval_push_recovery.mp4
-   ```
+
+   - ランダムコマンド（複数並列評価）：
+     ```bash
+     pixi run python -m tasks.eval --num_envs 16 --camera_env 0 -r logs/eval_random.mp4
+     ```
+   - 前進歩行：
+     ```bash
+     pixi run python -m tasks.eval --command 0.6 0.0 0.0 -r logs/eval_forward.mp4
+     ```
+   - 後退歩行：
+     ```bash
+     pixi run python -m tasks.eval --command -0.4 0.0 0.0 -r logs/eval_backward.mp4
+     ```
+   - 横歩き：
+     ```bash
+     pixi run python -m tasks.eval --command 0.0 0.25 0.0 -r logs/eval_lateral.mp4
+     ```
+   - その場旋回：
+     ```bash
+     pixi run python -m tasks.eval --command 0.0 0.0 0.5 -r logs/eval_turn.mp4
+     ```
+   - 静止保持：
+     ```bash
+     pixi run python -m tasks.eval --command 0.0 0.0 0.0 -r logs/eval_stand.mp4
+     ```
+   - 外乱プッシュ復帰：
+     ```bash
+     pixi run python -m tasks.eval --command 0.0 0.0 0.0 --push --push_vel 0.35 --push_interval 3.0 -r logs/eval_push_recovery.mp4
+     ```
 
 1. 評価結果として，目標／実測速度，並進・旋回 RMSE および追従率，骨盤および胴体姿勢（Pelvis / Torso RPY），関節誤差・腰および股ヨー平均角，足間距離，クリアランス，足裏傾き，ヨー角ドリフト，接地反力，平均水平速度，および転倒内訳（`fall_down` / `excess_tilt`）の 14 項目が標準出力に表示されます．
 
