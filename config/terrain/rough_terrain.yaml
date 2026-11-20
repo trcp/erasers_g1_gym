@@ -1,36 +1,36 @@
 # グリッド設定
-grid_size: [5, 5] # 生成されるグリッドのマス数
+grid_size: [10, 10] # 生成されるグリッドのマス数
 cell_size: 10.0     # １セルあたりの大きさ（m）
 
 # 一般設定
-max_height: 0.5     # 生成される地形の最大高度（m）
+max_height: 1.0     # 生成される地形の最大高度（m）
 flat_late: 0.5      # Plane 下に配置する平坦タイルの割合（0～1），0.5 は 50%
-edge_blend_cells: 3 # Plane 地形への接続距離（セル数）
-resolution: 50      # 最終高さ配列の1タイル各軸の分割数
+edge_blend_cells: 10 # Plane 地形への接続距離（セル数）
+resolution: 100      # 最終高さ配列の1タイル各軸の分割数
 
 terrains:
     # 階段型ピラミッド
     pyramid_stairs_terrain:
-        steps: 5            # 段数
+        steps: 10            # 段数
 
     # スロープ型プラミッド
     pyramid_sloped_terrain:
-        slope: 0.1          # 基準勾配（高さ差 / 水平距離，無次元）
+        slope: 0.3          # 基準勾配（高さ差 / 水平距離，無次元）
         profile: "linear"   # 勾配変化分布（linear, smoothstep, cosine）
 
     # 凹凸地形
     random_uniform_terrain:
         min_height: 0.01    # 凹凸の最小高度（m）
-        max_height: 0.05    # 凹凸の最大高度（m）
+        max_height: 0.5    # 凹凸の最大高度（m）
         height_step: 0.005  # 補間前に選ぶ高さの刻み（m），0.005 m = 5 mm
         resolution: 7       # 粗い生成格子の各軸の分割数
 
     # 障害物地形
     discrete_obstacles_terrain:
-        num_obstacles: 10   # 生成する障害物の数
+        num_obstacles: 20   # 生成する障害物の数
         min_height: 0.01    # 障害物の最小高度（m）
-        max_height: 0.05    # 障害物の最大高度（m）
-        height_step: 0.005  # 障害物の変異幅（m）
+        max_height: 0.3    # 障害物の最大高度（m）
+        height_step: 0.01  # 障害物の変異幅（m）
         resolution: 7       # 粗い生成格子の各軸の分割数
 
     # 波形地形
@@ -45,13 +45,13 @@ terrains:
         stone_size: 0.05    # 石の大きさ（m）
         distance: 0.02      # 石間の間隔（m）
         min_height: 0.005   # 石の最小高度（m）
-        max_height: 0.05    # 石の最大高度（m）
+        max_height: 0.15    # 石の最大高度（m）
         height_step: 0.005  # 石の変異幅（m）
-        randamize: false    # 石のランダム配置フラグ
+        randamize: true    # 石のランダム配置フラグ
     
     # ノイズ地形
     fractal_terrain:
-        levels: 5           # ノイズ階層数
+        levels: 10           # ノイズ階層数
         roughness: 0.5      # 階層ごとの振幅減衰率（0～1），0.5 は前階層の50%
-        min_height: 0.005   # ノイズの最小高度（m）
-        max_height: 0.05    # ノイズの最大高度（m）
+        min_height: 0.01   # ノイズの最小高度（m）
+        max_height: 0.3    # ノイズの最大高度（m）
