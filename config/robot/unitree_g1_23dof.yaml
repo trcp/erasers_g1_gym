@@ -1,18 +1,18 @@
-# Unitree R1 ロボット物理・関節構成設定（公式 MJCF 24 関節 / Unitree-R1-Flat 準拠）
-robot_name: "unitree_r1"
-mjcf_path: "assets/robots/unitree_r1_description/mjcf/unitree_r1.mjcf"
-urdf_path: "assets/robots/unitree_r1_description/urdf/r1.urdf"
+# Unitree G1（23-DOF）ロボット物理・関節構成設定
+robot_name: "unitree_g1_23dof"
+mjcf_path: "assets/robots/erasers_g1_description/mjcf/g1_23dof.xml"
+urdf_path: "assets/robots/erasers_g1_description/urdf/g1_23dof.urdf"
 
 base_link_name: "pelvis"
 torso_link_name: "torso_link"
 left_foot_link_name: "left_ankle_roll_link"
 right_foot_link_name: "right_ankle_roll_link"
-foot_height_offset: 0.055
+foot_height_offset: 0.035
 
-spawn_pos: [0.0, 0.0, 0.735]
+spawn_pos: [0.0, 0.0, 0.793]
 spawn_quat: [1.0, 0.0, 0.0, 0.0]
 
-# 可動モータ関節名リスト（unitree_r1.mjcf 順：24 関節全身制御）
+# 可動モータ関節名リスト（g1_23dof.xml 順：23 関節全身制御）
 joint_names:
   # 左脚 (6 関節)
   - "left_hip_pitch_joint"
@@ -28,8 +28,7 @@ joint_names:
   - "right_knee_joint"
   - "right_ankle_pitch_joint"
   - "right_ankle_roll_joint"
-  # 腰部 (2 関節：Unitree-R1-Flat 準拠の能動全身制御)
-  - "waist_roll_joint"
+  # 腰部 (1 関節)
   - "waist_yaw_joint"
   # 左腕 (5 関節)
   - "left_shoulder_pitch_joint"
@@ -44,17 +43,16 @@ joint_names:
   - "right_elbow_joint"
   - "right_wrist_roll_joint"
 
-# PD ゲイン（unitree_rl_mjlab / r1_constants.py 準拠）
+# PD ゲイン（Unitree G1 公式仕様準拠）
 default_kp: 100.0
 default_kd: 2.0
 joint_kp:
   hip_pitch: 100.0
   hip_roll: 100.0
   hip_yaw: 100.0
-  knee: 100.0
+  knee: 150.0
   ankle_pitch: 40.0
   ankle_roll: 40.0
-  waist_roll: 100.0
   waist_yaw: 100.0
   shoulder_pitch: 40.0
   shoulder_roll: 40.0
@@ -66,52 +64,49 @@ joint_kd:
   hip_pitch: 2.0
   hip_roll: 2.0
   hip_yaw: 2.0
-  knee: 2.0
+  knee: 4.0
   ankle_pitch: 2.0
   ankle_roll: 2.0
-  waist_roll: 2.0
   waist_yaw: 2.0
-  shoulder_pitch: 2.0
-  shoulder_roll: 2.0
+  shoulder_pitch: 1.0
+  shoulder_roll: 1.0
   shoulder_yaw: 1.0
   elbow: 1.0
   wrist_roll: 1.0
 
-# トルク制限値 [Nm]（r1_constants.py 準拠）
-default_effort_limit: 60.0
+# トルク制限値 [Nm]（g1_23dof.xml <actuator> ctrlrange 準拠）
+default_effort_limit: 88.0
 joint_effort_limit:
-  hip_pitch: 60.0
-  hip_roll: 60.0
-  hip_yaw: 60.0
-  knee: 60.0
+  hip_pitch: 88.0
+  hip_roll: 88.0
+  hip_yaw: 88.0
+  knee: 139.0
   ankle_pitch: 50.0
   ankle_roll: 50.0
-  waist_roll: 60.0
-  waist_yaw: 60.0
-  shoulder_pitch: 60.0
-  shoulder_roll: 60.0
-  shoulder_yaw: 33.0
-  elbow: 33.0
-  wrist_roll: 33.0
+  waist_yaw: 88.0
+  shoulder_pitch: 25.0
+  shoulder_roll: 25.0
+  shoulder_yaw: 25.0
+  elbow: 25.0
+  wrist_roll: 25.0
 
-# 公式アクションスケール則: scale = 0.25 * effort_limit / kp（全 24 関節非ゼロ勾配）
-default_action_scale: 0.15
+# アクションスケール則: scale = 0.25 * effort_limit / kp
+default_action_scale: 0.22
 joint_action_scales:
-  hip_pitch: 0.15
-  hip_roll: 0.15
-  hip_yaw: 0.15
-  knee: 0.15
+  hip_pitch: 0.22
+  hip_roll: 0.22
+  hip_yaw: 0.22
+  knee: 0.2317
   ankle_pitch: 0.3125
   ankle_roll: 0.3125
-  waist_roll: 0.15
-  waist_yaw: 0.15
-  shoulder_pitch: 0.375
-  shoulder_roll: 0.375
-  shoulder_yaw: 0.4125
-  elbow: 0.4125
-  wrist_roll: 0.4125
+  waist_yaw: 0.22
+  shoulder_pitch: 0.15625
+  shoulder_roll: 0.15625
+  shoulder_yaw: 0.3125
+  elbow: 0.3125
+  wrist_roll: 0.3125
 
-# 初期姿勢（r1_constants.py HOME_KEYFRAME 準拠）
+# 初期立位姿勢 [rad]
 default_joint_angles:
   left_hip_pitch_joint: -0.1
   left_hip_roll_joint: 0.0
@@ -125,7 +120,6 @@ default_joint_angles:
   right_knee_joint: 0.3
   right_ankle_pitch_joint: -0.2
   right_ankle_roll_joint: 0.0
-  waist_roll_joint: 0.0
   waist_yaw_joint: 0.0
   left_shoulder_pitch_joint: 0.35
   left_shoulder_roll_joint: 0.18

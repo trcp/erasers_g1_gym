@@ -1,0 +1,161 @@
+# Unitree G1（29-DOF）ロボット物理・関節構成設定
+robot_name: "unitree_g1_29dof"
+mjcf_path: "assets/robots/erasers_g1_description/mjcf/g1_29dof.xml"
+urdf_path: "assets/robots/erasers_g1_description/urdf/g1_29dof.urdf"
+
+base_link_name: "pelvis"
+torso_link_name: "torso_link"
+left_foot_link_name: "left_ankle_roll_link"
+right_foot_link_name: "right_ankle_roll_link"
+foot_height_offset: 0.035
+
+spawn_pos: [0.0, 0.0, 0.793]
+spawn_quat: [1.0, 0.0, 0.0, 0.0]
+
+# 可動モータ関節名リスト（g1_29dof.xml 順：29 関節全身制御）
+joint_names:
+  # 左脚 (6 関節)
+  - "left_hip_pitch_joint"
+  - "left_hip_roll_joint"
+  - "left_hip_yaw_joint"
+  - "left_knee_joint"
+  - "left_ankle_pitch_joint"
+  - "left_ankle_roll_joint"
+  # 右脚 (6 関節)
+  - "right_hip_pitch_joint"
+  - "right_hip_roll_joint"
+  - "right_hip_yaw_joint"
+  - "right_knee_joint"
+  - "right_ankle_pitch_joint"
+  - "right_ankle_roll_joint"
+  # 腰部 (3 関節)
+  - "waist_yaw_joint"
+  - "waist_roll_joint"
+  - "waist_pitch_joint"
+  # 左腕 (7 関節)
+  - "left_shoulder_pitch_joint"
+  - "left_shoulder_roll_joint"
+  - "left_shoulder_yaw_joint"
+  - "left_elbow_joint"
+  - "left_wrist_roll_joint"
+  - "left_wrist_pitch_joint"
+  - "left_wrist_yaw_joint"
+  # 右腕 (7 関節)
+  - "right_shoulder_pitch_joint"
+  - "right_shoulder_roll_joint"
+  - "right_shoulder_yaw_joint"
+  - "right_elbow_joint"
+  - "right_wrist_roll_joint"
+  - "right_wrist_pitch_joint"
+  - "right_wrist_yaw_joint"
+
+# PD ゲイン（Unitree G1 29-DOF 公式仕様準拠）
+default_kp: 100.0
+default_kd: 2.0
+joint_kp:
+  hip_pitch: 100.0
+  hip_roll: 100.0
+  hip_yaw: 100.0
+  knee: 150.0
+  ankle_pitch: 40.0
+  ankle_roll: 40.0
+  waist_yaw: 100.0
+  waist_roll: 100.0
+  waist_pitch: 100.0
+  shoulder_pitch: 40.0
+  shoulder_roll: 40.0
+  shoulder_yaw: 20.0
+  elbow: 20.0
+  wrist_roll: 20.0
+  wrist_pitch: 10.0
+  wrist_yaw: 10.0
+
+joint_kd:
+  hip_pitch: 2.0
+  hip_roll: 2.0
+  hip_yaw: 2.0
+  knee: 4.0
+  ankle_pitch: 2.0
+  ankle_roll: 2.0
+  waist_yaw: 2.0
+  waist_roll: 2.0
+  waist_pitch: 2.0
+  shoulder_pitch: 1.0
+  shoulder_roll: 1.0
+  shoulder_yaw: 1.0
+  elbow: 1.0
+  wrist_roll: 1.0
+  wrist_pitch: 0.5
+  wrist_yaw: 0.5
+
+# トルク制限値 [Nm]（g1_29dof.xml <actuator> ctrlrange 準拠）
+default_effort_limit: 88.0
+joint_effort_limit:
+  hip_pitch: 88.0
+  hip_roll: 88.0
+  hip_yaw: 88.0
+  knee: 139.0
+  ankle_pitch: 50.0
+  ankle_roll: 50.0
+  waist_yaw: 88.0
+  waist_roll: 50.0
+  waist_pitch: 50.0
+  shoulder_pitch: 25.0
+  shoulder_roll: 25.0
+  shoulder_yaw: 25.0
+  elbow: 25.0
+  wrist_roll: 25.0
+  wrist_pitch: 5.0
+  wrist_yaw: 5.0
+
+# アクションスケール則: scale = 0.25 * effort_limit / kp
+default_action_scale: 0.22
+joint_action_scales:
+  hip_pitch: 0.22
+  hip_roll: 0.22
+  hip_yaw: 0.22
+  knee: 0.2317
+  ankle_pitch: 0.3125
+  ankle_roll: 0.3125
+  waist_yaw: 0.22
+  waist_roll: 0.125
+  waist_pitch: 0.125
+  shoulder_pitch: 0.15625
+  shoulder_roll: 0.15625
+  shoulder_yaw: 0.3125
+  elbow: 0.3125
+  wrist_roll: 0.3125
+  wrist_pitch: 0.125
+  wrist_yaw: 0.125
+
+# 初期立位姿勢 [rad]
+default_joint_angles:
+  left_hip_pitch_joint: -0.1
+  left_hip_roll_joint: 0.0
+  left_hip_yaw_joint: 0.0
+  left_knee_joint: 0.3
+  left_ankle_pitch_joint: -0.2
+  left_ankle_roll_joint: 0.0
+  right_hip_pitch_joint: -0.1
+  right_hip_roll_joint: 0.0
+  right_hip_yaw_joint: 0.0
+  right_knee_joint: 0.3
+  right_ankle_pitch_joint: -0.2
+  right_ankle_roll_joint: 0.0
+  waist_yaw_joint: 0.0
+  waist_roll_joint: 0.0
+  waist_pitch_joint: 0.0
+  left_shoulder_pitch_joint: 0.35
+  left_shoulder_roll_joint: 0.18
+  left_shoulder_yaw_joint: 0.0
+  left_elbow_joint: 0.87
+  left_wrist_roll_joint: 0.0
+  left_wrist_pitch_joint: 0.0
+  left_wrist_yaw_joint: 0.0
+  right_shoulder_pitch_joint: 0.35
+  right_shoulder_roll_joint: -0.18
+  right_shoulder_yaw_joint: 0.0
+  right_elbow_joint: 0.87
+  right_wrist_roll_joint: 0.0
+  right_wrist_pitch_joint: 0.0
+  right_wrist_yaw_joint: 0.0

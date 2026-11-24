@@ -1,7 +1,7 @@
 [workspace]
 authors = ["GAI-313 <nakatogawagai@gmail.com>"]
 channels = ["conda-forge"]
-name = "ngs_r1_gym"
+name = "erasers_g1_gym"
 platforms = [{platform = "linux-64", cuda = "13"}]
 version = "0.1.0"
 

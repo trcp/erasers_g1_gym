@@ -8,26 +8,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
-_DUMMY_WORLD_BODIES = frozenset(
-    {
-        "waist_pitch",
-        "left_wrist_pitch",
-        "left_wrist_yaw",
-        "right_wrist_pitch",
-        "right_wrist_yaw",
-    }
-)
-_DUMMY_WORLD_JOINTS = frozenset(
-    {
-        "waist_pitch_joint",
-        "left_wrist_pitch_joint",
-        "left_wrist_yaw_joint",
-        "right_wrist_pitch_joint",
-        "right_wrist_yaw_joint",
-    }
-)
-
-
 def urdf_path_solver(path: str) -> str:
     """URDF 内の ROS パッケージ URI を絶対パスに置換する．
 
@@ -85,20 +65,25 @@ def urdf_path_solver(path: str) -> str:
 
 
 def mjcf_path_solver(path: str) -> str:
-    """
-    MJCF ファイル内の meshdir 相対パス解決および不要なダミーワールドボディの除去を行い，
-    Genesis 互換の一時 XML ファイルパスを返す．
-    サブモジュール側の元ファイルは一切変更しない．
+    """MJCF ファイル内の meshdir 相対パス解決および浮遊ダミーボディの動的除去を行う．
 
     Parameters
     ----------
     path : str
-        解決対象の MJCF (.mjcf / .xml) ファイルパス
+        解決対象の MJCF (.mjcf / .xml) ファイルパス．
 
     Returns
     -------
     str
-        メッシュパス解決済みの一時 .xml ファイルパス
+        メッシュパス解決済みの一時 .xml ファイルパス．
+
+    Notes
+    -----
+    ``<worldbody>`` 直下で ``name != "pelvis"`` の浮遊ダミーボディ（例: ``g1_23dof.xml`` の
+    ``waist_roll``，``waist_pitch``，``left/right_wrist_pitch``，``left/right_wrist_yaw``）とその配下関節を
+    動的検出し，実際に除去された関節名を参照する ``<actuator>`` / ``<sensor>`` のみを削除する．
+    ``g1_29dof.xml`` では該当ダミーボディが 0 個となるため全 29 関節が保持される．
+    サブモジュール側の元ファイルは一切変更しない．
     """
     source_path = Path(path).resolve()
     tree = ET.parse(source_path)
@@ -112,32 +97,37 @@ def mjcf_path_solver(path: str) -> str:
         compiler.set("meshdir", str(resolved_meshdir))
 
     # worldbody 直下の浮遊ダミーボディ除去，pelvis オフセット正規化，および free joint の物理的整合
+    removed_joints: set[str] = set()
     worldbody = root.find("worldbody")
     if worldbody is not None:
         for body in list(worldbody.findall("body")):
-            if body.get("name") in _DUMMY_WORLD_BODIES:
-                worldbody.remove(body)
-            elif body.get("name") == "pelvis":
+            if body.get("name") == "pelvis":
                 # gs.morphs.MJCF(pos=...) とベース高さが二重加算されないよう XML 側の初期 z オフセットをゼロ化
                 body.set("pos", "0 0 0")
+            else:
+                for dummy_joint in body.iter("joint"):
+                    jname = dummy_joint.get("name")
+                    if jname:
+                        removed_joints.add(jname)
+                worldbody.remove(body)
         for joint in worldbody.iter("joint"):
             if joint.get("name") == "floating_base_joint" or joint.get("type") == "free":
-                # <default><joint damping="1" armature="0.01"/> の継承を上書きして free joint の非物理減衰を根絶
+                # <default><joint damping=.../> の継承を上書きして free joint の非物理減衰を根絶
                 joint.set("damping", "0")
                 joint.set("armature", "0")
                 joint.set("frictionloss", "0")
 
-    # ダミー関節を参照するアクチュエータ・センサを除去
-    for section_name in ("actuator", "sensor"):
-        section = root.find(section_name)
-        if section is not None:
-            for elem in list(section):
-                if elem.get("joint") in _DUMMY_WORLD_JOINTS:
-                    section.remove(elem)
+    # 実際に除去されたダミー関節を参照するアクチュエータ・センサのみを除去
+    if removed_joints:
+        for section_name in ("actuator", "sensor"):
+            section = root.find(section_name)
+            if section is not None:
+                for elem in list(section):
+                    if elem.get("joint") in removed_joints:
+                        section.remove(elem)
 
     xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     digest = hashlib.sha1(f"{source_path}:{len(xml_bytes)}".encode("utf-8") + xml_bytes).hexdigest()[:12]
-    out_path = Path(tempfile.gettempdir()) / f"ngs_r1_gym_{source_path.stem}_{digest}.xml"
+    out_path = Path(tempfile.gettempdir()) / f"erasers_g1_gym_{source_path.stem}_{digest}.xml"
     out_path.write_bytes(xml_bytes)
     return str(out_path)
-

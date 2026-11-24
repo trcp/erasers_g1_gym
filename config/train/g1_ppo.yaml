@@ -1,4 +1,4 @@
-# rsl-rl PPO トレーニングハイパーパラメータ設定（Phase 2.11: Unitree-R1-Flat 準拠 + XZ 対称正則化）
+# rsl-rl PPO トレーニングハイパーパラメータ設定（Unitree G1 + XZ 対称正則化）
 
 algorithm:
   class_name: PPO
@@ -7,7 +7,7 @@ algorithm:
   clip_param: 0.2
   entropy_coef: 0.01
   num_learning_epochs: 5
-  num_mini_batches: 4
+  num_mini_batches: 8
   learning_rate: 1.0e-3
   schedule: adaptive
   gamma: 0.99
@@ -18,7 +18,7 @@ algorithm:
     use_data_augmentation: true
     use_mirror_loss: true
     mirror_loss_coeff: 0.5
-    data_augmentation_func: gym_modules.robot:r1_symmetry_augmentation
+    data_augmentation_func: gym_modules.robot:g1_symmetry_augmentation
 
 actor:
   class_name: MLPModel
@@ -42,7 +42,7 @@ obs_groups:
 num_steps_per_env: 24
 max_iterations: 50000
 save_interval: 500
-experiment_name: r1_walk
+experiment_name: g1_walk
 run_name: ""
 multi_gpu: false
 logger: tensorboard

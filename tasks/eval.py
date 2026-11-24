@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unitree R1 の学習済みポリシー推論・速度追従および全身歩容自然度定量評価エントリポイント．"""
+"""Unitree G1（23-DOF / 29-DOF）の学習済みポリシー推論・速度追従および全身歩容自然度定量評価エントリポイント．"""
 
 from __future__ import annotations
 
@@ -13,12 +13,12 @@ import torch
 import yaml
 from rsl_rl.runners import OnPolicyRunner
 
-from gym_modules.robot import UnitreeR1, quat_rotate_inverse, quat_to_rpy
-from tasks.train import resolve_critic_obs_groups_from_checkpoint
+from gym_modules.robot import UnitreeG1, quat_rotate_inverse, quat_to_rpy
+from tasks.train import VALID_ROBOT_MODELS, resolve_critic_obs_groups_from_checkpoint, resolve_robot_cfg_path
 
 
 def main() -> int:
-    """学習済みチェックポイントをロードし，Unitree R1 の推論および全 14 項目生体力学定量評価を実行する．
+    """学習済みチェックポイントをロードし，Unitree G1 の推論および全 14 項目生体力学定量評価を実行する．
 
     Returns
     -------
@@ -26,7 +26,19 @@ def main() -> int:
         終了コード（正常終了時は 0）．
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-c", "--checkpoint", type=str, default=None, help="モデルチェックポイントパス（省略時は最新モデル）")
+    parser.add_argument(
+        "--robot_model",
+        choices=VALID_ROBOT_MODELS,
+        default="g1_23dof",
+        help="評価する Unitree G1 モデル（g1_23dof または g1_29dof，既定値は g1_23dof）",
+    )
+    parser.add_argument(
+        "-c",
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="モデルチェックポイントパス（省略時はモデル別の最新モデル model_latest_<robot_model>.pt）",
+    )
     parser.add_argument("-v", "--viewer", action="store_true", help="Genesis ビューアを表示する")
     parser.add_argument(
         "-r",
@@ -77,6 +89,7 @@ def main() -> int:
 
     project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
     np_device = args.device if torch.cuda.is_available() else "cpu"
+    robot_cfg_value = resolve_robot_cfg_path(project_root, args.robot_model, args.robot_cfg)
 
     # チェックポイントの解決
     if args.checkpoint:
@@ -84,21 +97,23 @@ def main() -> int:
         if not checkpoint_path.is_absolute():
             checkpoint_path = project_root / checkpoint_path
     else:
-        checkpoint_path = project_root / "logs" / "checkpoints" / "model_latest.pt"
+        model_specific_ckpt = project_root / "logs" / "checkpoints" / f"model_latest_{args.robot_model}.pt"
+        fallback_ckpt = project_root / "logs" / "checkpoints" / "model_latest.pt"
+        checkpoint_path = model_specific_ckpt if model_specific_ckpt.exists() else fallback_ckpt
 
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
 
     # 学習設定 YAML の読み込み
-    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / "r1_ppo.yaml"
+    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / "g1_ppo.yaml"
     with train_cfg_path.open(encoding="utf-8") as stream:
         train_cfg: dict[str, Any] = yaml.safe_load(stream)
 
     record_path = args.record
 
-    # UnitreeR1 による強化学習並列環境の初期化（通常評価時は外乱プッシュを無効化）
-    robot = UnitreeR1(
-        config=args.robot_cfg,
+    # UnitreeG1 による強化学習並列環境の初期化（通常評価時は外乱プッシュを無効化）
+    robot = UnitreeG1(
+        config=robot_cfg_value,
         env_cfg=args.env_cfg,
         terrain_cfg=args.terrain,
         num_envs=args.num_envs,
@@ -163,7 +178,7 @@ def main() -> int:
     feet_force_history: list[torch.Tensor] = []
     speed_mag_history: list[torch.Tensor] = []
 
-    for step in range(args.steps):
+    for _step in range(args.steps):
         with torch.no_grad():
             actions = policy(obs)
         obs, rew, reset, extras = env.step(actions)
@@ -268,6 +283,7 @@ def main() -> int:
     max_joint_vel = float(torch.max(dof_vel_stack).item())
 
     jnames = list(env.joint_names)
+
     def _joint_mean_deg(jname: str) -> float:
         if jname in jnames:
             idx = jnames.index(jname)
@@ -275,6 +291,7 @@ def main() -> int:
         return 0.0
 
     waist_roll_deg = _joint_mean_deg("waist_roll_joint")
+    waist_pitch_deg = _joint_mean_deg("waist_pitch_joint")
     waist_yaw_deg = _joint_mean_deg("waist_yaw_joint")
     l_hip_yaw_deg = _joint_mean_deg("left_hip_yaw_joint")
     r_hip_yaw_deg = _joint_mean_deg("right_hip_yaw_joint")
@@ -292,7 +309,7 @@ def main() -> int:
 
     mean_reward = total_reward / args.steps
     print("=" * 72)
-    print(f"Evaluation Telemetry Summary ({args.steps} steps @ {round(1.0 / robot.dt)} Hz)")
+    print(f"Evaluation Telemetry Summary [{args.robot_model}] ({args.steps} steps @ {round(1.0 / robot.dt)} Hz)")
     print("-" * 72)
     print(f"  1. Target Command     [vx*, vy*, wz*]     : [{target_mean[0]:+7.4f}, {target_mean[1]:+7.4f}, {target_mean[2]:+7.4f}]")
     print(f"  2. Measured Mean Vel  [vx,  vy,  wz ]     : [{meas_mean[0]:+7.4f}, {meas_mean[1]:+7.4f}, {meas_mean[2]:+7.4f}]")
@@ -302,7 +319,9 @@ def main() -> int:
     print(f"  6. Mean Pelvis RPY [r, p, y]   [deg]      : [{rpy_mean[0]:+7.3f}, {rpy_mean[1]:+7.3f}, {rpy_mean[2]:+7.3f}]")
     print(f"     Mean Torso  RPY [r, p, y]   [deg]      : [{torso_rpy_mean[0]:+7.3f}, {torso_rpy_mean[1]:+7.3f}, {torso_rpy_mean[2]:+7.3f}] (|max|=[{torso_rpy_abs_max[0]:.2f}, {torso_rpy_abs_max[1]:.2f}])")
     print(f"  7. Joint Pos Error vs qpos RMSE [rad]     : {rmse_qpos:.4f} (max|dq|={max_joint_vel:.2f} rad/s)")
-    print(f"     Waist/HipYaw Mean [wR,wY,lHY,rHY][deg] : [{waist_roll_deg:+6.2f}, {waist_yaw_deg:+6.2f}, {l_hip_yaw_deg:+6.2f}, {r_hip_yaw_deg:+6.2f}]")
+    print(
+        f"     Waist/HipYaw Mean [wR,wP,wY,lHY,rHY]  : [{waist_roll_deg:+6.2f}, {waist_pitch_deg:+6.2f}, {waist_yaw_deg:+6.2f}, {l_hip_yaw_deg:+6.2f}, {r_hip_yaw_deg:+6.2f}] deg"
+    )
     print(f"  8. Angular Vel Tracking Rate    [%]       : {ang_tracking_rate_pct:.2f}%")
     print(f"  9. Mean Foot Separation [|dx|, |dy|] [m]  : [{feet_sep_mean[0]:.4f}, {feet_sep_mean[1]:.4f}]")
     print(f" 10. Peak Swing Foot Clearance [L, R] [m]   : [{peak_clear_lr[0]:.4f}, {peak_clear_lr[1]:.4f}]")

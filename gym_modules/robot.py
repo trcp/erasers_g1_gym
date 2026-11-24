@@ -1,4 +1,4 @@
-"""Unitree R1 ヒューマノイドロボットの強化学習・シミュレーション向け統合 API．"""
+"""Unitree G1 ヒューマノイドロボットの強化学習・シミュレーション向け統合 API．"""
 
 from __future__ import annotations
 
@@ -18,37 +18,58 @@ from tensordict import TensorDict
 from gym_modules.env.terrain import TerrainGenerator
 from gym_modules.file_path_solver import mjcf_path_solver, urdf_path_solver
 
-# Unitree R1 24 関節 MJCF 順序に基づく XZ 平面（左右反転）置換インデックスと符号反転係数
-# 順序: [L_leg(6), R_leg(6), waist_roll(1), waist_yaw(1), L_arm(5), R_arm(5)]
-_R1_24_MIRROR_PERM: tuple[int, ...] = (
-    6, 7, 8, 9, 10, 11,
-    0, 1, 2, 3, 4, 5,
-    12, 13,
-    19, 20, 21, 22, 23,
-    14, 15, 16, 17, 18,
-)
-_R1_24_MIRROR_SIGNS: tuple[float, ...] = (
-    1.0, -1.0, -1.0, 1.0, 1.0, -1.0,
-    1.0, -1.0, -1.0, 1.0, 1.0, -1.0,
-    -1.0, -1.0,
-    1.0, -1.0, -1.0, 1.0, -1.0,
-    1.0, -1.0, -1.0, 1.0, -1.0,
-)
 _CLOCK_MIRROR_PERM: tuple[int, ...] = (2, 3, 0, 1)
+_MIRROR_SPEC_CACHE: dict[tuple[str, ...], tuple[tuple[int, ...], tuple[float, ...]]] = {}
 
 
-def r1_symmetry_augmentation(
+def _build_g1_mirror_spec(joint_names: tuple[str, ...]) -> tuple[tuple[int, ...], tuple[float, ...]]:
+    """関節名リストから XZ 平面左右対称の置換インデックス列と符号反転係数を動的構築・キャッシュする．"""
+    cached = _MIRROR_SPEC_CACHE.get(joint_names)
+    if cached is not None:
+        return cached
+
+    if not joint_names:
+        raise ValueError("g1_symmetry_augmentation requires non-empty env.joint_names")
+
+    name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
+    perm_list: list[int] = []
+    sign_list: list[float] = []
+    for name in joint_names:
+        if name.startswith("left_"):
+            partner = f"right_{name[len('left_'):]}"
+        elif name.startswith("right_"):
+            partner = f"left_{name[len('right_'):]}"
+        else:
+            partner = name
+
+        if partner not in name_to_idx:
+            raise ValueError(f"Mirror partner joint '{partner}' not found for '{name}' in env.joint_names")
+
+        perm_list.append(name_to_idx[partner])
+        sign_list.append(-1.0 if ("roll" in name or "yaw" in name) else 1.0)
+
+    n = len(joint_names)
+    if not all(perm_list[perm_list[i]] == i for i in range(n)):
+        raise ValueError(f"Constructed mirror permutation is not an involution: {perm_list}")
+    if not all(sign_list[i] * sign_list[perm_list[i]] == 1.0 for i in range(n)):
+        raise ValueError("Constructed mirror signs are inconsistent across paired joints")
+
+    spec = (tuple(perm_list), tuple(sign_list))
+    _MIRROR_SPEC_CACHE[joint_names] = spec
+    return spec
+
+
+def g1_symmetry_augmentation(
     env: Any,
     obs: TensorDict | None,
     actions: torch.Tensor | None,
 ) -> tuple[TensorDict | None, torch.Tensor | None]:
-    """
-    rsl_rl Symmetry 拡張向けの XZ 平面左右対称データ拡張・ミラー損失関数．
+    """rsl_rl Symmetry 拡張向けの XZ 平面左右対称データ拡張・ミラー損失関数（23-DOF / 29-DOF 両対応）．
 
     Parameters
     ----------
     env : Any
-        UnitreeR1 環境インスタンス．
+        UnitreeG1 環境インスタンス．
     obs : TensorDict or None
         観測バッチ（``{"policy": [B, history_len * single_obs_dim]}``，任意で ``"privileged": [B, 200]`` を含む）．
     actions : torch.Tensor or None
@@ -59,9 +80,14 @@ def r1_symmetry_augmentation(
     tuple[TensorDict | None, torch.Tensor | None]
         元データと左右反転データをバッチ次元に結合した拡張テンソル群．
     """
-    n_act = int(getattr(env, "num_actions", 24))
-    if n_act != 24:
-        raise ValueError(f"r1_symmetry_augmentation expects 24-DOF R1 model, got num_actions={n_act}")
+    joint_names = tuple(getattr(env, "joint_names", ()))
+    perm_tuple, signs_tuple = _build_g1_mirror_spec(joint_names)
+    n_act = len(perm_tuple)
+    env_num_actions = int(getattr(env, "num_actions", n_act))
+    if env_num_actions != n_act:
+        raise ValueError(
+            f"g1_symmetry_augmentation joint count mismatch: len(joint_names)={n_act} != num_actions={env_num_actions}"
+        )
 
     obs_aug: TensorDict | None = None
     if obs is not None:
@@ -72,8 +98,8 @@ def r1_symmetry_augmentation(
         history_len = int(getattr(env, "history_len", 5))
         single_dim = policy_obs.shape[1] // history_len
 
-        perm = torch.tensor(_R1_24_MIRROR_PERM, device=device, dtype=torch.long)
-        signs = torch.tensor(_R1_24_MIRROR_SIGNS, device=device, dtype=dtype)
+        perm = torch.tensor(perm_tuple, device=device, dtype=torch.long)
+        signs = torch.tensor(signs_tuple, device=device, dtype=dtype)
         cmd_signs = torch.tensor([1.0, -1.0, -1.0], device=device, dtype=dtype)
         grav_signs = torch.tensor([1.0, -1.0, 1.0], device=device, dtype=dtype)
         ang_signs = torch.tensor([-1.0, 1.0, -1.0], device=device, dtype=dtype)
@@ -124,8 +150,8 @@ def r1_symmetry_augmentation(
     if actions is not None:
         device = actions.device
         dtype = actions.dtype
-        perm = torch.tensor(_R1_24_MIRROR_PERM, device=device, dtype=torch.long)
-        signs = torch.tensor(_R1_24_MIRROR_SIGNS, device=device, dtype=dtype)
+        perm = torch.tensor(perm_tuple, device=device, dtype=torch.long)
+        signs = torch.tensor(signs_tuple, device=device, dtype=dtype)
         mirrored_actions = actions[:, perm] * signs
         actions_aug = torch.cat([actions, mirrored_actions], dim=0)
 
@@ -187,8 +213,8 @@ def rpy_to_quat(rpy: torch.Tensor) -> torch.Tensor:
     return torch.stack([w, x, y, z], dim=-1)
 
 
-class UnitreeR1(VecEnv):
-    """Unitree R1 のエンティティ制御および並列 GPU 強化学習環境を一括管理する統合クラス．
+class UnitreeG1(VecEnv):
+    """Unitree G1（23-DOF / 29-DOF）のエンティティ制御および並列 GPU 強化学習環境を一括管理する統合クラス．
 
     Parameters
     ----------
@@ -196,9 +222,9 @@ class UnitreeR1(VecEnv):
         外部で生成された Scene．指定された場合は単一ロボットエンティティ制御モードとして動作する．
         None の場合は並列強化学習環境モードとして自律的に Scene および並列環境群を構築する．
     config : dict or str, optional
-        ロボット構成設定辞書または YAML ファイルのパス．None の場合は ``config/robot/unitree_r1.yaml`` を使用する．
+        ロボット構成設定辞書または YAML ファイルのパス．None の場合は ``config/robot/unitree_g1_23dof.yaml`` を使用する．
     env_cfg : dict or str, optional
-        強化学習環境設定辞書または YAML ファイルのパス．None の場合は ``config/env/r1_walk.yaml`` を使用する．
+        強化学習環境設定辞書または YAML ファイルのパス．None の場合は ``config/env/g1_walk.yaml`` を使用する．
     terrain_cfg : str, optional
         地形検証用 YAML 設定ファイルのパス．None の場合は基底 Plane のみを配置する．
     num_envs : int, optional
@@ -243,12 +269,12 @@ class UnitreeR1(VecEnv):
         self.record = record
         self._camera: Any | None = None
         self._is_recording: bool = False
-        self._cfg = self._load_config(config, "config/robot/unitree_r1.yaml")
+        self._cfg = self._load_config(config, "config/robot/unitree_g1_23dof.yaml")
 
         self._joint_names: list[str] = list(self._cfg.get("joint_names", []))
-        self._action_scale: float = float(self._cfg.get("default_action_scale", self._cfg.get("action_scale", 0.15)))
+        self._action_scale: float = float(self._cfg.get("default_action_scale", self._cfg.get("action_scale", 0.22)))
         self._action_scales: torch.Tensor | None = None
-        self.foot_height_offset: float = float(self._cfg.get("foot_height_offset", 0.055))
+        self.foot_height_offset: float = float(self._cfg.get("foot_height_offset", 0.035))
         self._motor_dofs: list[int] = []
         self._default_dof_pos: torch.Tensor | None = None
         self._base_kp: torch.Tensor | None = None
@@ -272,7 +298,7 @@ class UnitreeR1(VecEnv):
         self.enable_debug_vectors: bool = False
         self.common_step_counter: int = 0
         self._spawn_pos: tuple[float, float, float] = tuple(
-            float(v) for v in (spawn_pos if spawn_pos is not None else self._cfg.get("spawn_pos", [0.0, 0.0, 0.735]))
+            float(v) for v in (spawn_pos if spawn_pos is not None else self._cfg.get("spawn_pos", [0.0, 0.0, 0.793]))
         )
         self._spawn_quat: tuple[float, float, float, float] = tuple(
             float(v) for v in (spawn_quat if spawn_quat is not None else self._cfg.get("spawn_quat", [1.0, 0.0, 0.0, 0.0]))
@@ -291,7 +317,7 @@ class UnitreeR1(VecEnv):
                 self._camera = self._scene.add_camera(
                     res=(1280, 720),
                     pos=(2.2, -2.2, 1.35),
-                    lookat=(self._spawn_pos[0], self._spawn_pos[1], self._spawn_pos[2] - 0.08),
+                    lookat=(self._spawn_pos[0], self._spawn_pos[1], self._spawn_pos[2] - 0.07),
                     fov=45,
                     GUI=False,
                     debug=True,
@@ -300,7 +326,7 @@ class UnitreeR1(VecEnv):
         else:
             # 強化学習並列ベクトル環境モード
             self._is_env_mode = True
-            self.env_cfg = self._load_config(env_cfg, "config/env/r1_walk.yaml")
+            self.env_cfg = self._load_config(env_cfg, "config/env/g1_walk.yaml")
             self.cfg = {**self.env_cfg, **self._cfg}
 
             self.num_envs = int(num_envs if num_envs is not None else self.env_cfg.get("num_envs", 4096))
@@ -318,7 +344,7 @@ class UnitreeR1(VecEnv):
             self.episode_length_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
 
             self.history_len = int(self.env_cfg.get("history_len", 5))
-            self.num_actions = len(self._joint_names) if self._joint_names else 24
+            self.num_actions = len(self._joint_names) if self._joint_names else 23
             self.single_obs_dim = 16 + 3 * self.num_actions
             self.num_obs = self.single_obs_dim * self.history_len
             self.num_privileged_obs = 200
@@ -360,9 +386,9 @@ class UnitreeR1(VecEnv):
             self.walking_threshold = float(gait_cfg.get("walking_threshold", 0.1))
             self.running_threshold = float(gait_cfg.get("running_threshold", 1.5))
             self.swing_height = float(gait_cfg.get("swing_height", 0.10))
-            self.nominal_base_height = float(gait_cfg.get("nominal_base_height", 0.73))
-            self.nominal_feet_distance = float(gait_cfg.get("nominal_feet_distance", 0.164))
-            dist_range = gait_cfg.get("feet_distance_range", [0.12, 0.24])
+            self.nominal_base_height = float(gait_cfg.get("nominal_base_height", 0.78))
+            self.nominal_feet_distance = float(gait_cfg.get("nominal_feet_distance", 0.233))
+            dist_range = gait_cfg.get("feet_distance_range", [0.17, 0.30])
             self.min_feet_distance = float(dist_range[0])
             self.max_feet_distance = float(dist_range[1])
             self.arm_swing_amp = float(gait_cfg.get("arm_swing_amp", 0.25))
@@ -427,7 +453,7 @@ class UnitreeR1(VecEnv):
 
         project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
         model_relative = self._cfg.get("mjcf_path") or self._cfg.get(
-            "urdf_path", "assets/robots/unitree_r1_description/mjcf/unitree_r1.mjcf"
+            "urdf_path", "assets/robots/erasers_g1_description/mjcf/g1_23dof.xml"
         )
         model_source = (project_root / model_relative).resolve()
         if not model_source.exists():
@@ -606,7 +632,7 @@ class UnitreeR1(VecEnv):
         self.extras: dict[str, Any] = {}
 
     @property
-    def env(self) -> UnitreeR1:
+    def env(self) -> UnitreeG1:
         """rsl_rl 互換の VecEnv 学習環境インスタンス（自身）を返す．"""
         return self
 
@@ -617,7 +643,7 @@ class UnitreeR1(VecEnv):
 
     @property
     def num_dofs(self) -> int:
-        """可動モータ関節数（26）を返す．"""
+        """可動モータ関節数を返す．"""
         return len(self._joint_names)
 
     @property
@@ -634,7 +660,7 @@ class UnitreeR1(VecEnv):
 
     @property
     def joint_names(self) -> list[str]:
-        """26 個の可動関節名リストを返す．"""
+        """可動関節名リストを返す．"""
         return self._joint_names.copy()
 
     @property
@@ -654,7 +680,7 @@ class UnitreeR1(VecEnv):
 
     @property
     def action_scales(self) -> torch.Tensor:
-        """26 個の可動関節別のアクションスケールテンソルを返す．"""
+        """可動関節別のアクションスケールテンソルを返す．"""
         if self._action_scales is None:
             raise RuntimeError("Robot joints are not set up yet. Call setup_dofs() after scene.build().")
         return self._action_scales
@@ -684,7 +710,7 @@ class UnitreeR1(VecEnv):
             カメラが初期化されていない場合（record=True で初期化されていない場合）．
         """
         if self._camera is None:
-            raise RuntimeError("Camera is not initialized. Ensure 'record=True' is passed when instantiating UnitreeR1.")
+            raise RuntimeError("Camera is not initialized. Ensure 'record=True' is passed when instantiating UnitreeG1.")
         filepath = Path(filename)
         filepath.parent.mkdir(parents=True, exist_ok=True)
         record_fps = fps if fps is not None else round(1.0 / self.dt)
@@ -941,7 +967,7 @@ class UnitreeR1(VecEnv):
         if isinstance(self.base_pos, torch.Tensor) and target_env < self.base_pos.shape[0]:
             base_p = self.base_pos[target_env].detach().cpu().numpy()
         else:
-            base_p = np.array([0.0, 0.0, 0.72], dtype=np.float64)
+            base_p = np.array([0.0, 0.0, 0.78], dtype=np.float64)
 
         robot_world_pos = base_p + envs_offset
         lookat = robot_world_pos + np.array([0.0, 0.0, -0.12], dtype=np.float64)
@@ -1018,9 +1044,10 @@ class UnitreeR1(VecEnv):
             )
             self._scene.draw_debug_arrow(pos=origin_m, vec=meas_vec, radius=0.012, color=(0.1, 0.6, 1.0, 0.95))
 
-        # 3. 左右足の 3D 接地反力ベクトル（体重 276.5 N = 0.7 m，許容上限超えは赤色で警告）
-        force_scale = 0.7 / 276.5
-        max_cf = float(self.reward_weights.get("max_contact_force", 360.0))
+        # 3. 左右足の 3D 接地反力ベクトル（体重相当 N = 0.7 m，許容上限超えは赤色で警告）
+        body_weight = float(self.reward_weights.get("body_weight_n", 343.0))
+        force_scale = 0.7 / max(1.0, body_weight)
+        max_cf = float(self.reward_weights.get("max_contact_force", 450.0))
         for foot_idx in (self._left_foot_idx, self._right_foot_idx):
             f_vec_t = contact_forces0[foot_idx]
             f_norm = float(torch.norm(f_vec_t).item())
@@ -1101,12 +1128,12 @@ class UnitreeR1(VecEnv):
         )
 
     def get_dof_pos(self, envs_idx: int | list[int] | torch.Tensor | None = None) -> torch.Tensor:
-        """26 個の可動モータ関節角 [rad] を取得する．"""
+        """可動モータ関節角 [rad] を取得する．"""
         all_dof_pos = self._entity.get_dofs_position(envs_idx=envs_idx)
         return all_dof_pos[..., self._motor_dofs]
 
     def get_dof_vel(self, envs_idx: int | list[int] | torch.Tensor | None = None) -> torch.Tensor:
-        """26 個の可動モータ関節角速度 [rad/s] を取得する．"""
+        """可動モータ関節角速度 [rad/s] を取得する．"""
         all_dof_vel = self._entity.get_dofs_velocity(envs_idx=envs_idx)
         return all_dof_vel[..., self._motor_dofs]
 
@@ -1300,7 +1327,7 @@ class UnitreeR1(VecEnv):
         # エピソード開始時のドメインランダマイゼーション適用
         self._apply_domain_randomization()
 
-        # 初期スポーン位置の設定（MJCF 既定値 0.735 m に自動追従．地形指定時はタイルもランダム化）
+        # 初期スポーン位置の設定（MJCF 既定値 0.793 m に自動追従．地形指定時はタイルもランダム化）
         spawn_z = float(self._spawn_pos[2])
         if self._terrain is not None:
             spawn_positions = self._terrain.sample_spawn_positions(
@@ -1360,13 +1387,13 @@ class UnitreeR1(VecEnv):
         self.last_dof_vel[env_ids] = 0.0
         self.dof_torques[env_ids] = 0.0
 
-        # 足部初期位置・速度・接地状態・滞空時間の同期（MJCF 足部基準オフセット）
+        # 足部初期位置・速度・接地状態・滞空時間の同期（Unitree G1 MJCF 足部基準オフセット）
         foot_z = spawn_positions[:, 2] - spawn_z + self.foot_height_offset
         half_foot_y = 0.5 * float(self.nominal_feet_distance)
-        self.feet_pos[env_ids, 0, 0] = spawn_positions[:, 0] - 0.0017
+        self.feet_pos[env_ids, 0, 0] = spawn_positions[:, 0] - 0.0260
         self.feet_pos[env_ids, 0, 1] = spawn_positions[:, 1] + half_foot_y
         self.feet_pos[env_ids, 0, 2] = foot_z
-        self.feet_pos[env_ids, 1, 0] = spawn_positions[:, 0] - 0.0017
+        self.feet_pos[env_ids, 1, 0] = spawn_positions[:, 0] - 0.0260
         self.feet_pos[env_ids, 1, 1] = spawn_positions[:, 1] - half_foot_y
         self.feet_pos[env_ids, 1, 2] = foot_z
         self.feet_quat[env_ids] = init_quat.unsqueeze(1)
@@ -1592,7 +1619,7 @@ class UnitreeR1(VecEnv):
         self.obs_history_buf[:, -1, :] = single_obs
 
     def _compute_rewards(self) -> None:
-        """Phase 2.11: Unitree-R1-Flat 準拠の報酬群（torso_link 直接姿勢制御・variable_posture・dt スケーリング）を計算する．"""
+        """Unitree G1 歩行強化学習向け報酬群（torso_link 直接姿勢制御・variable_posture・dt スケーリング）を計算する．"""
         w = self.reward_weights
         base_lin_vel_local = quat_rotate_inverse(self.base_quat, self.base_lin_vel)
         base_ang_vel_local = quat_rotate_inverse(self.base_quat, self.base_ang_vel)
@@ -1723,7 +1750,7 @@ class UnitreeR1(VecEnv):
 
     def _check_termination(self) -> None:
         """転倒（骨盤および torso_link の高さ・傾斜角）およびタイムアウトの終了判定を行う．"""
-        min_height = float(self.term_cfg.get("min_base_height", 0.50))
+        min_height = float(self.term_cfg.get("min_base_height", 0.52))
         max_roll = float(self.term_cfg.get("max_roll", 0.70))
         max_pitch = float(self.term_cfg.get("max_pitch", 0.70))
 
@@ -1749,6 +1776,6 @@ class UnitreeR1(VecEnv):
         self.extras["excess_tilt"] = excess_tilt.clone()
 
 
-# クラスエイリアス（ユーザー指定および拡張互換性確保）
-UnitreeR1_Env = UnitreeR1
-UnitreeR1Env = UnitreeR1
+# クラスエイリアス（拡張互換性確保）
+UnitreeG1_Env = UnitreeG1
+UnitreeG1Env = UnitreeG1

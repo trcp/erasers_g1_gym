@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unitree R1 の強化学習（PPO）トレーニングエントリポイント．"""
+"""Unitree G1（23-DOF / 29-DOF）の強化学習（PPO）トレーニングエントリポイント．"""
 
 from __future__ import annotations
 
@@ -18,10 +18,18 @@ import torch
 import yaml
 from rsl_rl.runners import OnPolicyRunner
 
-from gym_modules.robot import UnitreeR1
+from gym_modules.robot import UnitreeG1
 
+VALID_ROBOT_MODELS = ("g1_23dof", "g1_29dof")
 LIVE_VIEWER_NUM_ENVS = 1
 _CKPT_PATTERN = re.compile(r"^model_(\d+|final)\.pt$")
+
+
+def resolve_robot_cfg_path(project_root: Path, robot_model: str, robot_cfg: str | None) -> str:
+    """ロボットモデル名または明示指定パスからロボット設定 YAML のパス文字列を解決する．"""
+    if robot_cfg:
+        return robot_cfg
+    return str(project_root / "config" / "robot" / f"unitree_{robot_model}.yaml")
 
 
 def resolve_critic_obs_groups_from_checkpoint(
@@ -98,11 +106,12 @@ def _run_live_viewer(
     env_cfg: str | None,
     terrain_cfg: str | None,
     device: str,
+    robot_model: str = "g1_23dof",
     show_viewer: bool = True,
     resume_path: Path | None = None,
 ) -> int:
     """学習タスクが生成する一時チェックポイントを監視し，1 体のみでリアルタイム推論可視化を行う．"""
-    robot = UnitreeR1(
+    robot = UnitreeG1(
         config=robot_cfg,
         env_cfg=env_cfg,
         terrain_cfg=terrain_cfg,
@@ -138,7 +147,7 @@ def _run_live_viewer(
             if hasattr(py_viewer, "set_message_text"):
                 py_viewer.set_message_text(display_text)
             if hasattr(py_viewer, "set_caption"):
-                py_viewer.set_caption(f"Unitree R1 - {display_text}")
+                py_viewer.set_caption(f"Unitree G1 ({robot_model}) - {display_text}")
 
     latest = _find_latest_checkpoint(watch_dir)
     init_ckpt = latest[1] if latest is not None else resume_path
@@ -201,7 +210,7 @@ def _run_live_viewer(
 
 
 def main() -> int:
-    """PPO による Unitree R1 歩行強化学習トレーニングを実行する．
+    """PPO による Unitree G1 歩行強化学習トレーニングを実行する．
 
     Returns
     -------
@@ -209,6 +218,12 @@ def main() -> int:
         終了コード（正常終了時は 0）．
     """
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--robot_model",
+        choices=VALID_ROBOT_MODELS,
+        default="g1_23dof",
+        help="使用する Unitree G1 モデル（g1_23dof または g1_29dof，既定値は g1_23dof）",
+    )
     parser.add_argument("--num_envs", type=int, default=None, help="並列環境数（省略時はコンフィグ値を使用）")
     parser.add_argument("--max_iterations", type=int, default=None, help="最大学習イテレーション数（省略時はコンフィグ値を使用）")
     parser.add_argument(
@@ -232,9 +247,10 @@ def main() -> int:
     np_device = args.device if torch.cuda.is_available() else "cpu"
 
     project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+    robot_cfg_value = resolve_robot_cfg_path(project_root, args.robot_model, args.robot_cfg)
 
     # 学習設定 YAML の読み込み
-    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / "r1_ppo.yaml"
+    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / "g1_ppo.yaml"
     with train_cfg_path.open(encoding="utf-8") as stream:
         train_cfg: dict[str, Any] = yaml.safe_load(stream)
 
@@ -247,19 +263,22 @@ def main() -> int:
         return _run_live_viewer(
             watch_dir=Path(args._live_viewer_watch_dir),
             train_cfg=train_cfg,
-            robot_cfg=args.robot_cfg,
+            robot_cfg=robot_cfg_value,
             env_cfg=args.env_cfg,
             terrain_cfg=args.terrain,
             device=np_device,
+            robot_model=args.robot_model,
             show_viewer=True,
             resume_path=viewer_resume_path,
         )
 
     max_iterations = args.max_iterations if args.max_iterations is not None else int(train_cfg.get("max_iterations", 1500))
 
-    # ログ出力ディレクトリの準備
+    # ログ出力ディレクトリの準備（既定 experiment_name の場合はモデル別に分離）
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%d_%H-%M-%S")
-    experiment_name = train_cfg.get("experiment_name", "r1_walk")
+    raw_exp_name = str(train_cfg.get("experiment_name", "g1_walk"))
+    experiment_name = f"{args.robot_model}_walk" if raw_exp_name == "g1_walk" else raw_exp_name
+    train_cfg["experiment_name"] = experiment_name
     log_dir = project_root / "logs" / experiment_name / timestamp
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -267,8 +286,8 @@ def main() -> int:
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     # 学習側は常にヘッドレス高速実行し，-v 指定時のみ 1 体ライブビューア・サブプロセスを起動
-    robot = UnitreeR1(
-        config=args.robot_cfg,
+    robot = UnitreeG1(
+        config=robot_cfg_value,
         env_cfg=args.env_cfg,
         terrain_cfg=args.terrain,
         num_envs=args.num_envs,
@@ -305,13 +324,15 @@ def main() -> int:
             "tasks.train",
             "--_live_viewer_watch_dir",
             str(log_dir),
+            "--robot_model",
+            args.robot_model,
             "--train_cfg",
             str(train_cfg_path),
+            "--robot_cfg",
+            robot_cfg_value,
             "--device",
             np_device,
         ]
-        if args.robot_cfg:
-            viewer_cmd.extend(["--robot_cfg", args.robot_cfg])
         if args.env_cfg:
             viewer_cmd.extend(["--env_cfg", args.env_cfg])
         if args.terrain:
@@ -330,12 +351,13 @@ def main() -> int:
     try:
         runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
 
-        # 最終モデルおよび最新モデルの保存
+        # 最終モデルおよび最新モデル（モデル別・汎用双方）の保存
         final_model_path = log_dir / "model_final.pt"
         runner.save(str(final_model_path))
 
-        latest_model_path = checkpoint_dir / "model_latest.pt"
-        shutil.copyfile(final_model_path, latest_model_path)
+        model_latest_path = checkpoint_dir / f"model_latest_{args.robot_model}.pt"
+        shutil.copyfile(final_model_path, model_latest_path)
+        shutil.copyfile(final_model_path, checkpoint_dir / "model_latest.pt")
     finally:
         if viewer_proc is not None and viewer_proc.poll() is None:
             viewer_proc.terminate()
