@@ -39,10 +39,37 @@ def _resolve_path(project_root: Path, raw_path: str) -> Path:
     return path if path.is_absolute() else (project_root / path)
 
 
+def _resolve_pelvis_body_id(mj_model: mujoco.MjModel) -> int:
+    """カメラ追従中心とするロボット骨盤（``pelvis``）ボディ ID を解決する．"""
+    for bname in ("pelvis", "torso_link", "base_link"):
+        bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, bname)
+        if bid > 0:
+            return int(bid)
+    return 1
+
+
+def _init_pelvis_tracking_camera(
+    mj_model: mujoco.MjModel,
+    distance: float = 2.6,
+    azimuth: float = 135.0,
+    elevation: float = -18.0,
+) -> mujoco.MjvCamera:
+    """``pelvis`` ボディ中心で追従・回転・ズームする MuJoCo トラッキングカメラを初期化する．"""
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+    cam.trackbodyid = _resolve_pelvis_body_id(mj_model)
+    cam.fixedcamid = -1
+    cam.distance = float(distance)
+    cam.azimuth = float(azimuth)
+    cam.elevation = float(elevation)
+    return cam
+
+
 def _update_tracking_camera(cam: mujoco.MjvCamera, base_pos: np.ndarray, free_cam: bool = True) -> None:
-    if free_cam:
+    if free_cam and cam.type == mujoco.mjtCamera.mjCAMERA_FREE:
         cam.lookat[0] = float(base_pos[0])
         cam.lookat[1] = float(base_pos[1])
+        cam.lookat[2] = float(base_pos[2])
 
 
 def _print_summary(
@@ -133,16 +160,10 @@ def _run_teleop_glfw(
     glfw.make_context_current(window)
     glfw.swap_interval(1)
 
-    cam = mujoco.MjvCamera()
     opt = mujoco.MjvOption()
     scn = mujoco.MjvScene(mj_model, maxgeom=4000)
     ctx = mujoco.MjrContext(mj_model, mujoco.mjtFontScale.mjFONTSCALE_150)
-
-    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam.distance = 2.6
-    cam.azimuth = 135.0
-    cam.elevation = -18.0
-    cam.lookat[:] = np.array([float(mj_data.qpos[0]), float(mj_data.qpos[1]), 0.78], dtype=np.float64)
+    cam = _init_pelvis_tracking_camera(mj_model, distance=2.6)
 
     teleop = TeleopCommandState(policy_active=False, emergency_stop=False)
     band = ElasticBand(enable=True)
@@ -199,10 +220,10 @@ def _run_teleop_glfw(
             action_cam = mujoco.mjtMouse.mjMOUSE_ROTATE_H if shift else mujoco.mjtMouse.mjMOUSE_ROTATE_V
         else:
             action_cam = mujoco.mjtMouse.mjMOUSE_ZOOM
-        mujoco.mjv_moveCamera(mj_model, action_cam, dx / win_h, dy / win_h, scn, cam)
+        mujoco.mjv_moveCamera(mj_model, action_cam, dx / win_h, dy / win_h, cam)
 
     def on_scroll(_win: Any, _xoff: float, yoff: float) -> None:
-        mujoco.mjv_moveCamera(mj_model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0.0, -0.05 * float(yoff), scn, cam)
+        mujoco.mjv_moveCamera(mj_model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0.0, -0.05 * float(yoff), cam)
 
     glfw.set_key_callback(window, on_key)
     glfw.set_mouse_button_callback(window, on_mouse_button)
@@ -461,12 +482,7 @@ def main() -> int:
         )
         writer = imageio.get_writer(str(record_path), fps=round(1.0 / control_dt))
 
-    cam = mujoco.MjvCamera()
-    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam.distance = 2.4
-    cam.azimuth = 135.0
-    cam.elevation = -18.0
-    cam.lookat[:] = np.array([float(mj_data.qpos[0]), float(mj_data.qpos[1]), 0.78], dtype=np.float64)
+    cam = _init_pelvis_tracking_camera(mj_model, distance=2.4)
 
     max_steps = max(1, round(duration / control_dt))
     cmd_hist: list[np.ndarray] = []
