@@ -300,7 +300,7 @@ def _run_teleop_glfw(
                 "Command [vx, vy, wz]\n"
                 "Speed [fwd/bwd/lat/yaw]\n"
                 "Meas [vx, vy, wz]\n"
-                "Height / Controls"
+                "Height"
             )
             right_col = (
                 f"{robot_model} | {status_str}\n"
@@ -308,7 +308,7 @@ def _run_teleop_glfw(
                 f"[{current_cmd[0]:+.2f}, {current_cmd[1]:+.2f}, {current_cmd[2]:+.2f}]\n"
                 f"[{teleop.fwd_speed:.2f} / {teleop.bwd_speed:.2f} / {teleop.lat_speed:.2f} / {teleop.yaw_speed:.2f}]\n"
                 f"[{local_lin_vel[0]:+.2f}, {local_lin_vel[1]:+.2f}, {local_ang_vel[2]:+.2f}]\n"
-                f"{float(base_pos[2]):.3f} m | WASD/QE:+RF, 9:Hang(7/8:Len), P:Pause, X:Kill"
+                f"{float(base_pos[2]):.3f} m"
             )
             mujoco.mjr_overlay(
                 mujoco.mjtFont.mjFONT_NORMAL,
