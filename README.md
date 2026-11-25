@@ -205,3 +205,39 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
    |`7` / `8`|吊り下げ長さの短縮 / 延長|吊り下げ高さを `0.1 m` 単位で調整|
    |`P`|ポリシー起動／一時停止|起動時は停止状態（物理時間進行）で待機|
    |`X`|緊急停止（タスクキル）|即座に物理停止・ウィンドウ終了|
+
+## Sim2Real 実機デプロイ（`-e mujoco` 環境） <a id="sim2real"></a>
+
+> [!WARNING]
+> 実機 Unitree G1 で実行する際は，必ずクレーン・ガントリーで吊り上げた状態かつ周囲の安全を確保し，ネットワークインタフェース名（`--interface`）を正しく指定してください．
+
+1. **実機デプロイの実行（`g1_23dof` / `g1_29dof`）**<br>
+   Unitree G1 と接続したネットワークインタフェース（例: `enp3s0`）を指定して `tasks.deploy` を起動します．起動時は `MotionSwitcherClient` により内蔵高レベル制御を自動解放し，全関節脱力（`ZERO_TORQUE`）状態で待機します．
+   ```bash
+   pixi run -e mujoco python -m tasks.deploy --interface enp3s0 --robot_model g1_23dof
+   ```
+   29-DOF モデルをデプロイする場合:
+   ```bash
+   pixi run -e mujoco python -m tasks.deploy --interface enp3s0 --robot_model g1_29dof
+   ```
+
+1. **実機安全ステート遷移とワイヤレスリモコン操作**<br>
+
+   |状態 / ボタン|動作|安全機構|
+   |:---|:---|:---|
+   |`ZERO_TORQUE`|全関節脱力状態で通信・稼働域を確認|全モータ `kp=0, kd=0` 維持|
+   |`Start` ボタン|`DEFAULT_POS` へ遷移|`--init_duration`（既定 3.0s）かけて立位姿勢へ線形補間|
+   |`A` ボタン|`RUNNING_POLICY` へ遷移|50 Hz で Actor 推論・スティック速度指令（`--max_cmd` 上限）を実行|
+   |`B` / `Select` / `L1+R1`|`DAMPING_STOP` へ即座に遷移|安全ダンピング減速後，全脱力して終了|
+
+> [!NOTE]
+> 傾斜角超過（`--max_tilt_deg` 既定 `45.0°`）または `rt/lowstate` 受信途絶（`0.25 s` 超過）を検知した場合は，自動的に `DAMPING_STOP` へ遷移します．
+
+1. **実機未接続時のループバック（`lo`）結合テスト**<br>
+   実機が手元にない場合でも，端末 1 で MuJoCo-DDS シミュレータを起動し，端末 2 から `--interface lo --skip_motion_switcher --dry_run_lo` を実行することで全ステート遷移を検証できます（`--dry_run_lo` は安全上 `lo` インタフェース以外では拒否されます）．
+   ```bash
+   pixi run -e mujoco python -m tasks.mujoco_sim --robot_model g1_23dof --elastic_band --domain_id 1 --interface lo --duration 10
+   ```
+   ```bash
+   pixi run -e mujoco python -m tasks.deploy --interface lo --domain_id 1 --robot_model g1_23dof --skip_motion_switcher --dry_run_lo --dry_run_duration 6.0
+   ```
