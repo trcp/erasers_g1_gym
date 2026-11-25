@@ -465,6 +465,10 @@ class TeleopCommandState:
     lat_speed: float = 0.30
     yaw_speed: float = 0.60
     min_speed: float = 0.10
+    min_fwd_speed: float | None = None
+    min_bwd_speed: float | None = None
+    min_lat_speed: float | None = None
+    min_yaw_speed: float | None = None
     max_fwd_speed: float = 1.00
     max_bwd_speed: float = 0.60
     max_lat_speed: float = 0.40
@@ -472,6 +476,56 @@ class TeleopCommandState:
     adjust_rate: float = 0.50  # [unit / s]
     policy_active: bool = False
     emergency_stop: bool = False
+
+    def __post_init__(self) -> None:
+        if self.min_fwd_speed is None:
+            self.min_fwd_speed = self.min_speed
+        if self.min_bwd_speed is None:
+            self.min_bwd_speed = self.min_speed
+        if self.min_lat_speed is None:
+            self.min_lat_speed = self.min_speed
+        if self.min_yaw_speed is None:
+            self.min_yaw_speed = self.min_speed
+        self.fwd_speed = min(self.max_fwd_speed, max(self.min_fwd_speed, self.fwd_speed))
+        self.bwd_speed = min(self.max_bwd_speed, max(self.min_bwd_speed, self.bwd_speed))
+        self.lat_speed = min(self.max_lat_speed, max(self.min_lat_speed, self.lat_speed))
+        self.yaw_speed = min(self.max_yaw_speed, max(self.min_yaw_speed, self.yaw_speed))
+
+    @classmethod
+    def from_env_cfg(
+        cls,
+        env_cfg: dict[str, Any],
+        *,
+        policy_active: bool = False,
+        emergency_stop: bool = False,
+    ) -> TeleopCommandState:
+        """``--env_cfg`` で読み込んだ環境設定辞書の ``commands`` から速度上下限を構築する．"""
+        cmd_cfg = env_cfg.get("commands", {})
+        lin_x = cmd_cfg.get("lin_vel_x", [-0.6, 1.0])
+        lin_y = cmd_cfg.get("lin_vel_y", [-0.4, 0.4])
+        ang_yaw = cmd_cfg.get("ang_vel_yaw", [-0.8, 0.8])
+
+        max_fwd = max(0.0, float(lin_x[1]))
+        max_bwd = max(0.0, -float(lin_x[0]))
+        max_lat = max(abs(float(lin_y[0])), abs(float(lin_y[1])))
+        max_yaw = max(abs(float(ang_yaw[0])), abs(float(ang_yaw[1])))
+
+        db_x = float(cmd_cfg.get("deadband_lin_vel_x", 0.10))
+        db_y = float(cmd_cfg.get("deadband_lin_vel_y", 0.08))
+        db_w = float(cmd_cfg.get("deadband_ang_vel_yaw", 0.08))
+
+        return cls(
+            min_fwd_speed=min(max_fwd, max(0.0, db_x)),
+            min_bwd_speed=min(max_bwd, max(0.0, db_x)),
+            min_lat_speed=min(max_lat, max(0.0, db_y)),
+            min_yaw_speed=min(max_yaw, max(0.0, db_w)),
+            max_fwd_speed=max_fwd,
+            max_bwd_speed=max_bwd,
+            max_lat_speed=max_lat,
+            max_yaw_speed=max_yaw,
+            policy_active=policy_active,
+            emergency_stop=emergency_stop,
+        )
 
     def toggle_policy(self) -> bool:
         """ポリシー起動 / 一時停止状態を切り替える．"""
@@ -493,14 +547,18 @@ class TeleopCommandState:
             speed_delta = -self.adjust_rate * dt
 
         if speed_delta != 0.0:
+            min_fwd = float(self.min_fwd_speed if self.min_fwd_speed is not None else self.min_speed)
+            min_bwd = float(self.min_bwd_speed if self.min_bwd_speed is not None else self.min_speed)
+            min_lat = float(self.min_lat_speed if self.min_lat_speed is not None else self.min_speed)
+            min_yaw = float(self.min_yaw_speed if self.min_yaw_speed is not None else self.min_speed)
             if "w" in keys:
-                self.fwd_speed = min(self.max_fwd_speed, max(self.min_speed, self.fwd_speed + speed_delta))
+                self.fwd_speed = min(self.max_fwd_speed, max(min_fwd, self.fwd_speed + speed_delta))
             if "s" in keys:
-                self.bwd_speed = min(self.max_bwd_speed, max(self.min_speed, self.bwd_speed + speed_delta))
+                self.bwd_speed = min(self.max_bwd_speed, max(min_bwd, self.bwd_speed + speed_delta))
             if "a" in keys or "d" in keys:
-                self.lat_speed = min(self.max_lat_speed, max(self.min_speed, self.lat_speed + speed_delta))
+                self.lat_speed = min(self.max_lat_speed, max(min_lat, self.lat_speed + speed_delta))
             if "q" in keys or "e" in keys:
-                self.yaw_speed = min(self.max_yaw_speed, max(self.min_speed, self.yaw_speed + speed_delta))
+                self.yaw_speed = min(self.max_yaw_speed, max(min_yaw, self.yaw_speed + speed_delta))
 
         vx = (self.fwd_speed if "w" in keys else 0.0) - (self.bwd_speed if "s" in keys else 0.0)
         vy = (self.lat_speed if "a" in keys else 0.0) - (self.lat_speed if "d" in keys else 0.0)

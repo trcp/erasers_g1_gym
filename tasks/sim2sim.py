@@ -165,7 +165,7 @@ def _run_teleop_glfw(
     ctx = mujoco.MjrContext(mj_model, mujoco.mjtFontScale.mjFONTSCALE_150)
     cam = _init_pelvis_tracking_camera(mj_model, distance=2.6)
 
-    teleop = TeleopCommandState(policy_active=False, emergency_stop=False)
+    teleop = TeleopCommandState.from_env_cfg(controller.env_cfg, policy_active=False, emergency_stop=False)
     band = ElasticBand(enable=True)
     band_body_id = resolve_band_body_id(mj_model)
     mouse_state = {"left": False, "middle": False, "right": False, "x": 0.0, "y": 0.0}
