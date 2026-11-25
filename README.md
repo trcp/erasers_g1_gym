@@ -233,11 +233,15 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
 > [!NOTE]
 > 傾斜角超過（`--max_tilt_deg` 既定 `45.0°`）または `rt/lowstate` 受信途絶（`0.25 s` 超過）を検知した場合は，自動的に `DAMPING_STOP` へ遷移します．
 
-1. **実機未接続時のループバック（`lo`）結合テスト**<br>
+1. **実機未接続時のループバック（`lo`）結合テストおよびログ診断**<br>
    実機が手元にない場合でも，端末 1 で MuJoCo-DDS シミュレータを起動し，端末 2 から `--interface lo --skip_motion_switcher --dry_run_lo` を実行することで全ステート遷移を検証できます（`--dry_run_lo` は安全上 `lo` インタフェース以外では拒否されます）．
+   実行時は既定で `logs/deploy/<robot_model>_<timestamp>/telemetry.npz` に全 50 Hz テレメトリが自動保存され（`--no_log` で無効化可），`--analyze_log` で診断サマリを確認できます．
    ```bash
    pixi run -e mujoco python -m tasks.mujoco_sim --robot_model g1_23dof --elastic_band --domain_id 1 --interface lo --duration 10
    ```
    ```bash
    pixi run -e mujoco python -m tasks.deploy --interface lo --domain_id 1 --robot_model g1_23dof --skip_motion_switcher --dry_run_lo --dry_run_duration 6.0
+   ```
+   ```bash
+   pixi run -e mujoco python -m tasks.deploy --analyze_log logs/deploy/<ディレクトリ>/telemetry.npz
    ```

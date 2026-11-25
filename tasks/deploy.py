@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 import math
 import os
@@ -24,7 +25,11 @@ from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwi
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublisher, ChannelSubscriber
 from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowCmd_ as HGLowCmdDefault
 from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
-from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_ as HGLowCmd_, LowState_ as HGLowState_
+from unitree_sdk2py.idl.unitree_hg.msg.dds_ import (
+    IMUState_ as HGIMUState_,
+    LowCmd_ as HGLowCmd_,
+    LowState_ as HGLowState_,
+)
 from unitree_sdk2py.utils.crc import CRC
 
 from gym_modules.sim2sim_policy import (
@@ -39,6 +44,11 @@ TOPIC_LOWCMD = "rt/lowcmd"
 TOPIC_LOWSTATE = "rt/lowstate"
 TOPIC_SPORTMODE = "rt/sportmodestate"
 TOPIC_ODOMMODE = "rt/lf/odommodestate"
+TOPIC_SECONDARY_IMU = "rt/secondary_imu"
+
+LIN_VEL_CODE_ZERO = 0
+LIN_VEL_CODE_SPORTMODE = 1
+LIN_VEL_CODE_ODOM = 2
 
 VALID_G1_MODELS = ("g1_23dof", "g1_29dof")
 G1_NUM_MOTORS = 29
@@ -206,6 +216,196 @@ def _load_joint_limits_from_mjcf(mjcf_path: Path, joint_names: list[str]) -> tup
     return lower, upper
 
 
+class TelemetryRecorder:
+    """実機デプロイ中の 50 Hz センサ・推論・指令テレメトリを記録し `.npz` へ保存する．"""
+
+    def __init__(self, robot_model: str, joint_names: list[str], kp: np.ndarray, kd: np.ndarray, default_dof_pos: np.ndarray) -> None:
+        self.meta: dict[str, Any] = {
+            "robot_model": np.array([robot_model]),
+            "joint_names": np.array(joint_names),
+            "kp": np.asarray(kp, dtype=np.float64),
+            "kd": np.asarray(kd, dtype=np.float64),
+            "default_dof_pos": np.asarray(default_dof_pos, dtype=np.float64),
+        }
+        self._cols: dict[str, list[Any]] = {
+            "wall_time": [],
+            "loop_dt": [],
+            "infer_dt": [],
+            "lowstate_tick": [],
+            "lowstate_age_s": [],
+            "sport_age_s": [],
+            "odom_age_s": [],
+            "secondary_imu_age_s": [],
+            "lin_vel_source_used": [],
+            "deploy_state": [],
+            "imu_quat": [],
+            "imu_rpy": [],
+            "imu_gyro": [],
+            "imu_acc": [],
+            "secondary_imu_quat": [],
+            "secondary_imu_gyro": [],
+            "projected_gravity": [],
+            "local_lin_vel": [],
+            "sport_vel_world": [],
+            "odom_vel_world": [],
+            "cmd_vel": [],
+            "dof_pos": [],
+            "dof_vel": [],
+            "dof_tau_est": [],
+            "target_dof_pos": [],
+            "raw_actions": [],
+        }
+
+    def __len__(self) -> int:
+        return len(self._cols["wall_time"])
+
+    def record(self, **sample: Any) -> None:
+        for key, buf in self._cols.items():
+            buf.append(sample[key])
+
+    def save(self, out_dir: Path) -> Path | None:
+        if len(self) == 0:
+            return None
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / "telemetry.npz"
+        payload = dict(self.meta)
+        for key, vals in self._cols.items():
+            dtype = np.int64 if key == "lowstate_tick" else (
+                np.int32 if key in ("lin_vel_source_used", "deploy_state") else np.float64
+            )
+            payload[key] = np.asarray(vals, dtype=dtype)
+        np.savez_compressed(out_path, **payload)
+        return out_path
+
+
+def _dominant_freq_hz(signal_arr: np.ndarray, dt: float) -> tuple[float, float]:
+    """時系列信号の平均除去後 FFT 主周波数 [Hz] と振幅 (peak-to-peak) を返す．"""
+    if len(signal_arr) < 8 or dt <= 0.0:
+        return 0.0, 0.0
+    centered = signal_arr - np.mean(signal_arr)
+    spec = np.abs(np.fft.rfft(centered))
+    freqs = np.fft.rfftfreq(len(centered), d=dt)
+    if len(spec) <= 1:
+        return 0.0, float(np.max(signal_arr) - np.min(signal_arr))
+    spec[0] = 0.0
+    peak_idx = int(np.argmax(spec))
+    return float(freqs[peak_idx]), float(np.max(signal_arr) - np.min(signal_arr))
+
+
+def analyze_telemetry_log(log_path: Path) -> int:
+    """保存済み ``telemetry.npz`` を読み込み実機デプロイ診断サマリを標準出力へ表示する．"""
+    if not log_path.exists():
+        raise FileNotFoundError(f"Telemetry log not found: {log_path}")
+
+    with np.load(log_path, allow_pickle=False) as data:
+        robot_model = str(data["robot_model"][0])
+        joint_names = [str(x) for x in data["joint_names"]]
+        default_q = data["default_dof_pos"]
+        wall_time = data["wall_time"]
+        loop_dt = data["loop_dt"]
+        infer_dt = data["infer_dt"]
+        tick = data["lowstate_tick"]
+        low_age = data["lowstate_age_s"]
+        sport_age = data["sport_age_s"]
+        odom_age = data["odom_age_s"]
+        sec_age = data["secondary_imu_age_s"]
+        lv_src = data["lin_vel_source_used"]
+        states = data["deploy_state"]
+        imu_quat = data["imu_quat"]
+        imu_gyro = data["imu_gyro"]
+        sec_quat = data["secondary_imu_quat"]
+        dof_pos = data["dof_pos"]
+        dof_tau = data["dof_tau_est"]
+        target_q = data["target_dof_pos"]
+        raw_act = data["raw_actions"]
+
+    n_samples = len(wall_time)
+    if n_samples == 0:
+        print(f"Telemetry log is empty: {log_path}")
+        return 0
+
+    def_mask = states == DeployState.DEFAULT_POS.value
+    pol_mask = states == DeployState.RUNNING_POLICY.value
+    valid_dt = loop_dt[loop_dt > 0.0]
+    mean_dt = float(np.mean(valid_dt)) if len(valid_dt) > 0 else 0.02
+
+    rpy_deg = np.stack([quat_to_rpy_np(q) * (180.0 / math.pi) for q in imu_quat], axis=0)
+    sec_rpy_deg = np.stack([quat_to_rpy_np(q) * (180.0 / math.pi) for q in sec_quat], axis=0)
+
+    print("=" * 76)
+    print(f"G1 Sim2Real Telemetry Diagnostics [{robot_model}] : {log_path}")
+    print("-" * 76)
+    print(f"  Samples / Wall Duration      : {n_samples} steps / {float(wall_time[-1] - wall_time[0]):.2f} s")
+    print(
+        f"  Loop dt [mean, max]      [ms]: [{mean_dt * 1e3:.2f}, {float(np.max(valid_dt)) * 1e3 if len(valid_dt) else 0.0:.2f}]"
+    )
+    if np.any(pol_mask):
+        pol_inf = infer_dt[pol_mask] * 1e3
+        print(f"  Policy Infer [mean, max] [ms]: [{float(np.mean(pol_inf)):.2f}, {float(np.max(pol_inf)):.2f}]")
+    tick_diffs = np.diff(tick)
+    print(
+        f"  LowState Age [mean, max] [ms]: [{float(np.mean(low_age)) * 1e3:.2f}, {float(np.max(low_age)) * 1e3:.2f}], "
+        f"static_ticks={int(np.sum(tick_diffs == 0))}"
+    )
+    print(
+        f"  Sport/Odom/SecIMU Fresh  [%] : sport={float(np.mean((sport_age >= 0.0) & (sport_age <= 0.15)) * 100.0):.1f}%, "
+        f"odom={float(np.mean((odom_age >= 0.0) & (odom_age <= 0.15)) * 100.0):.1f}%, "
+        f"sec_imu={float(np.mean((sec_age >= 0.0) & (sec_age <= 0.15)) * 100.0):.1f}%"
+    )
+    print(
+        f"  Actor lin_vel Source     [%] : zero={float(np.mean(lv_src == LIN_VEL_CODE_ZERO) * 100.0):.1f}%, "
+        f"sport={float(np.mean(lv_src == LIN_VEL_CODE_SPORTMODE) * 100.0):.1f}%, "
+        f"odom={float(np.mean(lv_src == LIN_VEL_CODE_ODOM) * 100.0):.1f}%"
+    )
+
+    if np.any(def_mask):
+        def_rpy = rpy_deg[def_mask]
+        tail_n = max(1, len(def_rpy) // 3)
+        print(
+            f"  DEFAULT_POS Roll/Pitch  [deg]: mean=[{float(np.mean(def_rpy[-tail_n:, 0])):+.2f}, {float(np.mean(def_rpy[-tail_n:, 1])):+.2f}]"
+        )
+    if np.any(pol_mask):
+        pol_rpy = rpy_deg[pol_mask]
+        f_r, pp_r = _dominant_freq_hz(pol_rpy[:, 0], mean_dt)
+        f_p, pp_p = _dominant_freq_hz(pol_rpy[:, 1], mean_dt)
+        print(
+            f"  POLICY Roll  [pp, freq]      : {pp_r:.2f} deg @ {f_r:.2f} Hz | std={float(np.std(pol_rpy[:, 0])):.2f} deg"
+        )
+        print(
+            f"  POLICY Pitch [pp, freq]      : {pp_p:.2f} deg @ {f_p:.2f} Hz | std={float(np.std(pol_rpy[:, 1])):.2f} deg"
+        )
+        if np.any((sec_age[pol_mask] >= 0.0) & (sec_age[pol_mask] <= 0.15)):
+            diff_rp = sec_rpy_deg[pol_mask, :2] - pol_rpy[:, :2]
+            print(
+                f"  Torso-Pelvis IMU Diff   [deg]: mean=[{float(np.mean(diff_rp[:, 0])):+.2f}, {float(np.mean(diff_rp[:, 1])):+.2f}]"
+            )
+        print(
+            f"  POLICY Gyro RMS [x,y,z][rad/s]: [{float(np.sqrt(np.mean(imu_gyro[pol_mask, 0] ** 2))):.3f}, "
+            f"{float(np.sqrt(np.mean(imu_gyro[pol_mask, 1] ** 2))):.3f}, {float(np.sqrt(np.mean(imu_gyro[pol_mask, 2] ** 2))):.3f}]"
+        )
+
+        print("-" * 76)
+        print("  Per-Joint RUNNING_POLICY Summary (def -> mean_q, track_rmse, |act|>=9.9, |tau|_max)")
+        for idx, jname in enumerate(joint_names):
+            if not any(
+                k in jname for k in ("hip_pitch", "hip_roll", "knee", "ankle", "waist_yaw", "shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow")
+            ):
+                continue
+            q_pol = dof_pos[pol_mask, idx]
+            tgt_pol = target_q[pol_mask, idx]
+            act_pol = raw_act[pol_mask, idx]
+            tau_pol = dof_tau[pol_mask, idx]
+            rmse_q = float(np.sqrt(np.mean((tgt_pol - q_pol) ** 2)))
+            sat_pct = float(np.mean(np.abs(act_pol) >= 9.9) * 100.0)
+            tau_max = float(np.max(np.abs(tau_pol)))
+            print(
+                f"    {jname:27s}: def={default_q[idx]:+.3f}, mean_q={float(np.mean(q_pol)):+.3f}, "
+                f"rmse={rmse_q:.3f}, sat={sat_pct:5.1f}%, tau_max={tau_max:5.2f} Nm"
+            )
+    print("=" * 76)
+    return 0
+
+
 class G1RealDeployer:
     """Unitree SDK2 Python を用いた Unitree G1 Sim2Real 安全デプロイ制御器．"""
 
@@ -232,6 +432,7 @@ class G1RealDeployer:
         dry_run_lo: bool = False,
         dry_run_duration: float = 5.0,
         dry_run_cmd: tuple[float, float, float] = (0.4, 0.0, 0.0),
+        log_dir: Path | None = None,
         project_root: Path | None = None,
     ) -> None:
         if dry_run_lo and interface != "lo":
@@ -336,18 +537,25 @@ class G1RealDeployer:
         self._stop_requested = False
 
         self.low_state_count = 0
+        self.low_state_tick = 0
         self.last_low_state_mono = 0.0
         self.mode_machine = 0
         self.base_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        self.imu_rpy = np.zeros(3, dtype=np.float64)
         self.local_ang_vel = np.zeros(3, dtype=np.float64)
+        self.imu_acc = np.zeros(3, dtype=np.float64)
         self.dof_pos = self.default_dof_pos.copy()
         self.dof_vel = np.zeros(self.num_actions, dtype=np.float64)
+        self.dof_tau_est = np.zeros(self.num_actions, dtype=np.float64)
         self.remote_state = RemoteState()
 
         self.sport_vel_world = np.zeros(3, dtype=np.float64)
         self.sport_vel_mono = 0.0
         self.odom_vel_world = np.zeros(3, dtype=np.float64)
         self.odom_vel_mono = 0.0
+        self.sec_imu_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        self.sec_imu_gyro = np.zeros(3, dtype=np.float64)
+        self.sec_imu_mono = 0.0
         self._warned_zero_lin_vel = False
 
         self.state = DeployState.ZERO_TORQUE
@@ -356,24 +564,47 @@ class G1RealDeployer:
         self.gait_phase = 0.0
         self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
 
+        self.log_dir = log_dir
+        self.recorder = (
+            TelemetryRecorder(self.robot_model, self.joint_names, self.kp, self.kd, self.default_dof_pos)
+            if log_dir is not None
+            else None
+        )
+
         self.low_cmd = HGLowCmdDefault()
         self.low_cmd_pub: ChannelPublisher | None = None
         self.low_state_sub: ChannelSubscriber | None = None
         self.sport_sub: ChannelSubscriber | None = None
         self.odom_sub: ChannelSubscriber | None = None
+        self.sec_imu_sub: ChannelSubscriber | None = None
         self.sent_cmd_count = 0
+
+        self._warmup_policy()
+
+    def _warmup_policy(self) -> None:
+        """CUDA 等デバイス上の初回推論カーネル構築遅延を防ぐ事前ウォームアップ推論．"""
+        dummy_obs = torch.zeros((1, self.num_obs), device=self.device, dtype=torch.float32)
+        with torch.no_grad():
+            for _ in range(5):
+                _ = self.policy(dummy_obs)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
 
     def _on_low_state(self, msg: HGLowState_) -> None:
         with self._lock:
             self.low_state_count += 1
+            self.low_state_tick = int(msg.tick)
             self.last_low_state_mono = time.monotonic()
             self.mode_machine = int(msg.mode_machine)
             self.base_quat = np.array([float(msg.imu_state.quaternion[k]) for k in range(4)], dtype=np.float64)
+            self.imu_rpy = np.array([float(msg.imu_state.rpy[k]) for k in range(3)], dtype=np.float64)
             self.local_ang_vel = np.array([float(msg.imu_state.gyroscope[k]) for k in range(3)], dtype=np.float64)
+            self.imu_acc = np.array([float(msg.imu_state.accelerometer[k]) for k in range(3)], dtype=np.float64)
             for idx, slot in enumerate(self.dds_slots):
                 ms = msg.motor_state[int(slot)]
                 self.dof_pos[idx] = float(ms.q)
                 self.dof_vel[idx] = float(ms.dq)
+                self.dof_tau_est[idx] = float(ms.tau_est)
             self.remote_state = self.remote_parser.parse(msg.wireless_remote)
 
     def _on_sport_state(self, msg: SportModeState_) -> None:
@@ -385,6 +616,12 @@ class G1RealDeployer:
         with self._lock:
             self.odom_vel_world = np.array([float(msg.velocity[k]) for k in range(3)], dtype=np.float64)
             self.odom_vel_mono = time.monotonic()
+
+    def _on_secondary_imu(self, msg: HGIMUState_) -> None:
+        with self._lock:
+            self.sec_imu_quat = np.array([float(msg.quaternion[k]) for k in range(4)], dtype=np.float64)
+            self.sec_imu_gyro = np.array([float(msg.gyroscope[k]) for k in range(3)], dtype=np.float64)
+            self.sec_imu_mono = time.monotonic()
 
     def release_high_level_mode(self) -> None:
         """実機の既存スポーツ／高レベルモードを解放し，Low-Level 制御権限を取得する．"""
@@ -420,6 +657,9 @@ class G1RealDeployer:
         self.odom_sub = ChannelSubscriber(TOPIC_ODOMMODE, SportModeState_)
         self.odom_sub.Init(self._on_odom_state, 10)
 
+        self.sec_imu_sub = ChannelSubscriber(TOPIC_SECONDARY_IMU, HGIMUState_)
+        self.sec_imu_sub.Init(self._on_secondary_imu, 10)
+
         wait_start = time.monotonic()
         while time.monotonic() - wait_start < 5.0:
             with self._lock:
@@ -430,21 +670,29 @@ class G1RealDeployer:
             f"Timed out waiting for '{TOPIC_LOWSTATE}' on interface='{self.interface}', domain_id={self.domain_id}."
         )
 
-    def _resolve_local_lin_vel(self, base_quat: np.ndarray, now_mono: float) -> np.ndarray:
-        """設定と受信鮮度に基づきベース局所線形速度 [vx, vy, vz] を返す．"""
+    def _resolve_local_lin_vel(self, base_quat: np.ndarray, now_mono: float) -> tuple[np.ndarray, int]:
+        """設定と受信鮮度に基づきベース局所線形速度 [vx, vy, vz] とソース識別コードを返す．"""
         fresh_limit = 0.15
         if self.lin_vel_source == "zero":
-            return np.zeros(3, dtype=np.float64)
-        if self.lin_vel_source in ("auto", "sportmode") and (now_mono - self.sport_vel_mono) <= fresh_limit:
-            return quat_rotate_inverse_np(base_quat, self.sport_vel_world)
-        if self.lin_vel_source in ("auto", "odom") and (now_mono - self.odom_vel_mono) <= fresh_limit:
-            return quat_rotate_inverse_np(base_quat, self.odom_vel_world)
-        if not self._warned_zero_lin_vel:
+            return np.zeros(3, dtype=np.float64), LIN_VEL_CODE_ZERO
+        if (
+            self.lin_vel_source in ("auto", "sportmode")
+            and self.sport_vel_mono > 0.0
+            and (now_mono - self.sport_vel_mono) <= fresh_limit
+        ):
+            return quat_rotate_inverse_np(base_quat, self.sport_vel_world), LIN_VEL_CODE_SPORTMODE
+        if (
+            self.lin_vel_source in ("auto", "odom")
+            and self.odom_vel_mono > 0.0
+            and (now_mono - self.odom_vel_mono) <= fresh_limit
+        ):
+            return quat_rotate_inverse_np(base_quat, self.odom_vel_world), LIN_VEL_CODE_ODOM
+        if not self._warned_zero_lin_vel and self.state != DeployState.ZERO_TORQUE:
             print(
                 f"WARNING: No fresh velocity on '{TOPIC_SPORTMODE}'/'{TOPIC_ODOMMODE}'; using zero lin_vel fallback.",
             )
             self._warned_zero_lin_vel = True
-        return np.zeros(3, dtype=np.float64)
+        return np.zeros(3, dtype=np.float64), LIN_VEL_CODE_ZERO
 
     def build_single_obs(
         self,
@@ -507,15 +755,15 @@ class G1RealDeployer:
 
         for idx, slot in enumerate(self.dds_slots):
             mc = cmd.motor_cmd[int(slot)]
+            # 公式 unitree_rl_gym (init_cmd_hg + create_zero_cmd) 準拠で有効軸は mode=1 を維持
+            mc.mode = 1
             if not active:
-                mc.mode = 0
                 mc.q = 0.0
                 mc.dq = 0.0
                 mc.tau = 0.0
                 mc.kp = 0.0
                 mc.kd = 0.0
             else:
-                mc.mode = 1
                 mc.q = float(target_q[idx]) if target_q is not None else 0.0
                 mc.dq = 0.0
                 mc.tau = 0.0
@@ -558,6 +806,7 @@ class G1RealDeployer:
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
 
         start_mono = time.monotonic()
+        prev_tick_mono = start_mono
         state_enter_mono = start_mono
         interp_start_q = self.dof_pos.copy()
         policy_steps = 0
@@ -565,14 +814,28 @@ class G1RealDeployer:
         try:
             while not self._stop_requested:
                 tick_start = time.monotonic()
+                loop_dt = tick_start - prev_tick_mono if policy_steps > 0 or self.state != DeployState.ZERO_TORQUE else 0.0
+                prev_tick_mono = tick_start
+
                 with self._lock:
                     base_quat = self.base_quat.copy()
+                    imu_rpy = self.imu_rpy.copy()
                     local_ang_vel = self.local_ang_vel.copy()
+                    imu_acc = self.imu_acc.copy()
                     dof_pos = self.dof_pos.copy()
                     dof_vel = self.dof_vel.copy()
+                    dof_tau_est = self.dof_tau_est.copy()
                     remote = self.remote_state
+                    low_tick = self.low_state_tick
                     last_state_mono = self.last_low_state_mono
-                    local_lin_vel = self._resolve_local_lin_vel(base_quat, tick_start)
+                    sport_vel_world = self.sport_vel_world.copy()
+                    odom_vel_world = self.odom_vel_world.copy()
+                    sport_age = (tick_start - self.sport_vel_mono) if self.sport_vel_mono > 0.0 else -1.0
+                    odom_age = (tick_start - self.odom_vel_mono) if self.odom_vel_mono > 0.0 else -1.0
+                    sec_imu_quat = self.sec_imu_quat.copy()
+                    sec_imu_gyro = self.sec_imu_gyro.copy()
+                    sec_imu_age = (tick_start - self.sec_imu_mono) if self.sec_imu_mono > 0.0 else -1.0
+                    local_lin_vel, lv_source_code = self._resolve_local_lin_vel(base_quat, tick_start)
 
                 if self.remote_parser.is_emergency_stop(remote):
                     print("Emergency stop button pressed on wireless remote -> transitioning to DAMPING_STOP.")
@@ -585,7 +848,14 @@ class G1RealDeployer:
                     self.state = DeployState.DAMPING_STOP
                     state_enter_mono = tick_start
 
-                if self.state == DeployState.ZERO_TORQUE:
+                tick_state = self.state
+                cmd_vel_log = np.zeros(3, dtype=np.float64)
+                target_q_log = dof_pos.copy()
+                raw_action_log = np.zeros(self.num_actions, dtype=np.float64)
+                infer_dt = 0.0
+                stop_after_record = False
+
+                if tick_state == DeployState.ZERO_TORQUE:
                     self._publish_cmd(self.pack_motor_cmd(None, None, None, active=False))
                     go_default = self.remote_parser.rising_edge(remote, "start") or (
                         self.dry_run_lo and (tick_start - state_enter_mono) >= 0.6
@@ -596,9 +866,10 @@ class G1RealDeployer:
                         state_enter_mono = tick_start
                         print("Transition -> DEFAULT_POS (interpolating smoothly to standing pose).")
 
-                elif self.state == DeployState.DEFAULT_POS:
+                elif tick_state == DeployState.DEFAULT_POS:
                     ratio = min(1.0, (tick_start - state_enter_mono) / self.init_duration)
                     cmd_q = (1.0 - ratio) * interp_start_q + ratio * self.default_dof_pos
+                    target_q_log = cmd_q.copy()
                     self._publish_cmd(self.pack_motor_cmd(cmd_q, self.kp, self.kd, active=True))
 
                     # 観測履歴を最新初期姿勢で常時同期
@@ -619,24 +890,28 @@ class G1RealDeployer:
                         state_enter_mono = tick_start
                         print("Transition -> RUNNING_POLICY (50 Hz neural policy active).")
 
-                elif self.state == DeployState.RUNNING_POLICY:
+                elif tick_state == DeployState.RUNNING_POLICY:
                     cmd_vel = (
                         self.dry_run_cmd.copy()
                         if self.dry_run_lo
                         else self.remote_parser.to_velocity_command(remote, self.max_cmd)
                     )
+                    cmd_vel_log = cmd_vel.copy()
                     single_obs = self.build_single_obs(
                         cmd_vel, base_quat, local_lin_vel, local_ang_vel, dof_pos, dof_vel
                     )
                     self.obs_history = np.roll(self.obs_history, shift=-1, axis=0)
                     self.obs_history[-1, :] = single_obs
 
+                    t_inf0 = time.monotonic()
                     obs_tensor = torch.from_numpy(self.obs_history.reshape(1, -1)).to(
                         device=self.device, dtype=torch.float32
                     )
                     with torch.no_grad():
                         raw_action = self.policy(obs_tensor).squeeze(0).detach().cpu().numpy().astype(np.float64)
+                    infer_dt = time.monotonic() - t_inf0
 
+                    raw_action_log = raw_action.copy()
                     clipped_action = np.clip(raw_action, -10.0, 10.0)
                     self.last_actions = clipped_action
                     target_q = np.clip(
@@ -644,6 +919,7 @@ class G1RealDeployer:
                         self.dof_lower,
                         self.dof_upper,
                     )
+                    target_q_log = target_q.copy()
                     self.target_dof_pos = target_q
                     self._publish_cmd(self.pack_motor_cmd(target_q, self.kp, self.kd, active=True))
 
@@ -660,12 +936,45 @@ class G1RealDeployer:
                         state_enter_mono = tick_start
                         print("Dry-run duration reached -> transitioning to DAMPING_STOP.")
 
-                elif self.state == DeployState.DAMPING_STOP:
+                elif tick_state == DeployState.DAMPING_STOP:
                     zero_kp = np.zeros(self.num_actions, dtype=np.float64)
                     self._publish_cmd(self.pack_motor_cmd(dof_pos, zero_kp, self.damping_kd, active=True))
                     if (tick_start - state_enter_mono) >= 0.4:
                         self._publish_cmd(self.pack_motor_cmd(None, None, None, active=False))
-                        break
+                        stop_after_record = True
+
+                if self.recorder is not None and tick_state != DeployState.ZERO_TORQUE:
+                    self.recorder.record(
+                        wall_time=tick_start - start_mono,
+                        loop_dt=loop_dt,
+                        infer_dt=infer_dt,
+                        lowstate_tick=low_tick,
+                        lowstate_age_s=tick_start - last_state_mono,
+                        sport_age_s=sport_age,
+                        odom_age_s=odom_age,
+                        secondary_imu_age_s=sec_imu_age,
+                        lin_vel_source_used=lv_source_code,
+                        deploy_state=tick_state.value,
+                        imu_quat=base_quat,
+                        imu_rpy=imu_rpy,
+                        imu_gyro=local_ang_vel,
+                        imu_acc=imu_acc,
+                        secondary_imu_quat=sec_imu_quat,
+                        secondary_imu_gyro=sec_imu_gyro,
+                        projected_gravity=get_gravity_orientation_np(base_quat),
+                        local_lin_vel=local_lin_vel,
+                        sport_vel_world=sport_vel_world,
+                        odom_vel_world=odom_vel_world,
+                        cmd_vel=cmd_vel_log,
+                        dof_pos=dof_pos,
+                        dof_vel=dof_vel,
+                        dof_tau_est=dof_tau_est,
+                        target_dof_pos=target_q_log,
+                        raw_actions=raw_action_log,
+                    )
+
+                if stop_after_record:
+                    break
 
                 remain = self.control_dt - (time.monotonic() - tick_start)
                 if remain > 0.0:
@@ -677,6 +986,10 @@ class G1RealDeployer:
         finally:
             signal.signal(signal.SIGINT, prev_sigint)
             signal.signal(signal.SIGTERM, prev_sigterm)
+            if self.recorder is not None and self.log_dir is not None:
+                saved = self.recorder.save(self.log_dir)
+                if saved is not None:
+                    print(f"Telemetry saved to: {saved} ({len(self.recorder)} samples)")
             print(
                 f"Deploy finished [{self.robot_model}]: final_state={self.state.name}, "
                 f"policy_steps={policy_steps}, sent_lowcmd={self.sent_cmd_count}, rx_lowstate={self.low_state_count}"
@@ -685,7 +998,7 @@ class G1RealDeployer:
 
     def close(self) -> None:
         """DDS パブリッシャ・サブスクライバを安全に終了・解放する．"""
-        for ch in (self.low_cmd_pub, self.low_state_sub, self.sport_sub, self.odom_sub):
+        for ch in (self.low_cmd_pub, self.low_state_sub, self.sport_sub, self.odom_sub, self.sec_imu_sub):
             if ch is not None:
                 try:
                     ch.Close()
@@ -696,7 +1009,7 @@ class G1RealDeployer:
 def main() -> int:
     """Unitree G1 Sim2Real 実機制御エントリポイント．"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--interface", type=str, required=True, help="DDS ネットワークインタフェース名（例: enp3s0, eth0, lo）")
+    parser.add_argument("--interface", type=str, default=None, help="DDS ネットワークインタフェース名（例: enp3s0, eth0, lo）")
     parser.add_argument("--domain_id", type=int, default=0, help="CycloneDDS ドメイン ID（実機既定: 0，MuJoCo 検証例: 1）")
     parser.add_argument(
         "--robot_model",
@@ -735,14 +1048,31 @@ def main() -> int:
     )
     parser.add_argument("--dry_run_duration", type=float, default=5.0, help="ドライラン時の終了継続時間 [s]（既定: 5.0）")
     parser.add_argument("--dry_run_cmd", nargs=3, type=float, default=[0.4, 0.0, 0.0], help="ドライラン時の固定速度コマンド")
+    parser.add_argument("--log_dir", type=str, default=None, help="テレメトリ保存先ディレクトリ（省略時は logs/deploy/<timestamp>）")
+    parser.add_argument("--no_log", action="store_true", help="テレメトリ記録を無効化する")
+    parser.add_argument("--analyze_log", type=str, default=None, help="保存済み telemetry.npz を診断解析して終了する")
     parser.add_argument("--device", type=str, default="cpu", help="推論デバイス（既定: cpu）")
     args = parser.parse_args()
 
     project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+    if args.analyze_log:
+        return analyze_telemetry_log(_resolve_path(project_root, args.analyze_log))
+
+    if not args.interface:
+        parser.error("--interface is required unless --analyze_log is specified.")
+
     ckpt_path = _resolve_path(project_root, args.checkpoint or f"logs/checkpoints/model_latest_{args.robot_model}.pt")
     robot_cfg_path = _resolve_path(project_root, args.robot_cfg or f"config/robot/unitree_{args.robot_model}.yaml")
     env_cfg_path = _resolve_path(project_root, args.env_cfg)
     train_cfg_path = _resolve_path(project_root, args.train_cfg)
+
+    log_dir: Path | None = None
+    if not args.no_log:
+        if args.log_dir:
+            log_dir = _resolve_path(project_root, args.log_dir)
+        else:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            log_dir = project_root / "logs" / "deploy" / f"{args.robot_model}_{ts}"
 
     for req_path, label in (
         (ckpt_path, "Checkpoint"),
@@ -773,6 +1103,7 @@ def main() -> int:
         dry_run_lo=args.dry_run_lo,
         dry_run_duration=args.dry_run_duration,
         dry_run_cmd=tuple(args.dry_run_cmd),
+        log_dir=log_dir,
         project_root=project_root,
     )
     try:
