@@ -148,3 +148,60 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
    >>> [!note]
    速度矢印の長さは実速度 [m/s] に `0.8` を乗じた値（m），外乱矢印は速度摂動に `1.5` を乗じた値，接地反力は標準体重 `343.0 N` が `0.7 m` となるスケールで描画されます．
    >>>
+
+# MuJoCo-DDS 制御検証（`-e mujoco` 環境）
+
+1. **MuJoCo 環境のインストール**<br>
+   Genesis 環境とは独立した MuJoCo + Unitree SDK2 Python 環境（`-e mujoco`）を構築します．
+   ```bash
+   pixi install -e mujoco
+   ```
+
+1. **2 プロセス DDS 結合テスト（`g1_23dof` / `g1_29dof`）**<br>
+   端末 1 で MuJoCo-DDS ブリッジ（`unitree_hg` 29 スロット・仮想吊り下げバネ `--elastic_band` 対応）を起動し，端末 2 から `CRC()` 付き `rt/lowcmd` を送信して応答を検証します．
+   ```bash
+   pixi run -e mujoco python -m tasks.mujoco_sim --robot_model g1_23dof --elastic_band -v
+   ```
+   ```bash
+   pixi run -e mujoco python -m tasks.mujoco_dds_test --robot_model g1_23dof --duration 6
+   ```
+   29-DOF モデルを検証する場合：
+   ```bash
+   pixi run -e mujoco python -m tasks.mujoco_sim --robot_model g1_29dof --elastic_band -r logs/mujoco_g1_29dof_dds_test.mp4 --duration 10
+   ```
+   ```bash
+   pixi run -e mujoco python -m tasks.mujoco_dds_test --robot_model g1_29dof --duration 6
+   ```
+
+# MuJoCo Sim2Sim（`-e mujoco` 環境）
+
+1. **単一プロセス Sim2Sim 推論・動画録画**<br>
+   Genesis で学習したチェックポイント（既定 `logs/checkpoints/model_latest_<robot_model>.pt`）を単一プロセス上で起動した MuJoCo（`third_party/unitree_mujoco/unitree_robots/g1/scene_<23|29>dof.xml`）へ読み込み，`50 Hz` 推論＋`500 Hz` 物理ステップで検証します．
+   ```bash
+   pixi run -e mujoco python -m tasks.sim2sim --robot_model g1_23dof --command 0.6 0.0 0.0 -r logs/sim2sim_g1_23dof_forward.mp4
+   ```
+   29-DOF モデルを評価・表示する場合：
+   ```bash
+   pixi run -e mujoco python -m tasks.sim2sim --robot_model g1_29dof --command 0.6 0.0 0.0 -v
+   ```
+
+1. **リアルタイムキーボード操縦（`--teleop`）**<br>
+   `--teleop` を付与すると専用の GLFW インタラクティブウィンドウが起動します．安全のため起動直後は **吊り下げ有効（ハング ON）かつポリシー停止状態（`PAUSED`）** で物理時間のみ進行しながら待機し，**`P` キーを押下して初めてポリシーが起動** します．
+   ```bash
+   pixi run -e mujoco python -m tasks.sim2sim --robot_model g1_23dof --teleop
+   ```
+
+   |キー|機能|備考|
+   |:---|:---|:---|
+   |`W`（押し続け）|Forward（前進）|離すと停止へ復帰|
+   |`S`（押し続け）|Back（後退）|離すと停止へ復帰|
+   |`A`（押し続け）|Left（左移動）|離すと停止へ復帰|
+   |`D`（押し続け）|Right（右移動）|離すと停止へ復帰|
+   |`Q`（押し続け）|CCW（左旋回）|離すと停止へ復帰|
+   |`E`（押し続け）|CW（右旋回）|離すと停止へ復帰|
+   |`[W/A/S/D/Q/E]` ＋ `R`|移動速度を上げる|押し続け中の方向成分を段階増速|
+   |`[W/A/S/D/Q/E]` ＋ `F`|移動速度を下げる|押し続け中の方向成分を段階減速|
+   |`9`|ハング（吊り下げ）ON / OFF|既定は ON（吊り下げ状態）|
+   |`7` / `8`|吊り下げ長さの短縮 / 延長|吊り下げ高さを `0.1 m` 単位で調整|
+   |`P`|ポリシー起動／一時停止|起動時は停止状態（物理時間進行）で待機|
+   |`X`|緊急停止（タスクキル）|即座に物理停止・ウィンドウ終了|

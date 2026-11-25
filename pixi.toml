@@ -11,9 +11,45 @@ PYTHONPATH = "."
 [tasks]
 
 [dependencies]
-python = "3.11.*"
-genesis-world = ">=1.4.0"
+numpy = "*"
+pyyaml = "*"
 pytorch = { version = ">=2.4", build = "*cuda*" }
 
-[pypi-dependencies]
+[feature.genesis.dependencies]
+python = "3.11.*"
+genesis-world = ">=1.4.0"
+
+[feature.genesis.pypi-dependencies]
 rsl-rl-lib = "*"
+
+[feature.mujoco.dependencies]
+python = "3.10.*"
+mujoco = ">=3.0"
+pygame = "*"
+cyclonedds = "0.10.*"
+cmake = "*"
+c-compiler = "*"
+cxx-compiler = "*"
+pkg-config = "*"
+pip = "*"
+setuptools = "*"
+wheel = "*"
+yaml-cpp = "*"
+spdlog = "*"
+glfw = "*"
+
+[feature.mujoco.pypi-options]
+no-build-isolation = ["cyclonedds", "unitree_sdk2py"]
+
+[feature.mujoco.pypi-dependencies]
+unitree_sdk2py = { path = "third_party/unitree_sdk2_python", editable = true }
+imageio = "*"
+imageio-ffmpeg = "*"
+
+[feature.mujoco.activation.env]
+CYCLONEDDS_HOME = "$CONDA_PREFIX"
+
+[environments]
+default = ["genesis"]
+genesis = ["genesis"]
+mujoco = ["mujoco"]

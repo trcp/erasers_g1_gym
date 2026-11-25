@@ -1,0 +1,508 @@
+"""Unitree G1（23-DOF / 29-DOF）強化学習ポリシーの MuJoCo Sim2Sim 推論・観測・テレオペ制御モジュール．"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import numpy as np
+import torch
+import torch.nn as nn
+import yaml
+
+_ACTIVATIONS: dict[str, type[nn.Module]] = {
+    "elu": nn.ELU,
+    "relu": nn.ReLU,
+    "tanh": nn.Tanh,
+    "leaky_relu": nn.LeakyReLU,
+    "lrelu": nn.LeakyReLU,
+    "silu": nn.SiLU,
+    "swish": nn.SiLU,
+}
+
+
+def quat_rotate_inverse_np(q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """ワールド座標系ベクトル v をクォータニオン q=[w, x, y, z] でボディ局所座標系へ変換する．"""
+    w = float(q[0])
+    xyz = np.asarray(q[1:4], dtype=np.float64)
+    vec = np.asarray(v, dtype=np.float64)
+    a = vec * (2.0 * w * w - 1.0)
+    b = np.cross(xyz, vec) * (2.0 * w)
+    c = xyz * (2.0 * float(np.dot(xyz, vec)))
+    return a - b + c
+
+
+def get_gravity_orientation_np(q: np.ndarray) -> np.ndarray:
+    """ワールド重力ベクトル [0, 0, -1] をベース局所フレームへ射影する．"""
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    gx = -2.0 * (x * z - w * y)
+    gy = -2.0 * (y * z + w * x)
+    gz = -(1.0 - 2.0 * (x * x + y * y))
+    return np.array([gx, gy, gz], dtype=np.float64)
+
+
+def quat_to_rpy_np(q: np.ndarray) -> np.ndarray:
+    """クォータニオン [w, x, y, z] をロール・ピッチ・ヨー角 [rad] に変換する．"""
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    r32 = 2.0 * (y * z + w * x)
+    r33 = 1.0 - 2.0 * (x * x + y * y)
+    r31 = max(-0.999999, min(0.999999, 2.0 * (x * z - w * y)))
+    r21 = 2.0 * (x * y + w * z)
+    r11 = 1.0 - 2.0 * (y * y + z * z)
+    return np.array([math.atan2(r32, r33), math.asin(-r31), math.atan2(r21, r11)], dtype=np.float64)
+
+
+def _resolve_joint_param_array(
+    joint_names: list[str],
+    param_spec: dict[str, Any] | float | int,
+    default_val: float,
+) -> np.ndarray:
+    """部位名部分一致（長いキー優先）またはスカラー値から関節別 1D 配列を構築する．"""
+    if not isinstance(param_spec, dict):
+        return np.full((len(joint_names),), float(param_spec), dtype=np.float64)
+
+    sorted_items = sorted(param_spec.items(), key=lambda kv: len(kv[0]), reverse=True)
+    values: list[float] = []
+    for name in joint_names:
+        matched = float(default_val)
+        for key, val in sorted_items:
+            if key in name:
+                matched = float(val)
+                break
+        values.append(matched)
+    return np.asarray(values, dtype=np.float64)
+
+
+class _NormalizedActorPolicy(nn.Module):
+    """rsl_rl EmpiricalNormalization + MLPModel と出力一致する軽量推論ラッパ．"""
+
+    def __init__(
+        self,
+        mlp: nn.Sequential,
+        mean: torch.Tensor | None,
+        std: torch.Tensor | None,
+        eps: float = 1e-2,
+    ) -> None:
+        super().__init__()
+        self.mlp = mlp
+        self.eps = eps
+        if mean is not None and std is not None:
+            self.register_buffer("obs_mean", mean.clone().detach())
+            self.register_buffer("obs_std", std.clone().detach())
+            self.has_norm = True
+        else:
+            self.has_norm = False
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        if self.has_norm:
+            obs = (obs - self.obs_mean) / (self.obs_std + self.eps)
+        return self.mlp(obs)
+
+
+def load_actor_policy(
+    checkpoint_path: str | Path,
+    train_cfg: dict[str, Any] | None = None,
+    device: str | torch.device = "cpu",
+) -> tuple[nn.Module, int, int]:
+    """学習済みチェックポイントから rsl_rl 非依存の PyTorch Actor 推論モデルを復元する．"""
+    ckpt = torch.load(str(checkpoint_path), map_location=device, weights_only=False)
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Unsupported checkpoint format: {checkpoint_path}")
+
+    act_name = str((train_cfg or {}).get("actor", {}).get("activation", "elu")).lower()
+    act_cls = _ACTIVATIONS.get(act_name, nn.ELU)
+
+    if isinstance(ckpt.get("actor_state_dict"), dict):
+        sd = ckpt["actor_state_dict"]
+        prefix = "mlp."
+        mean = sd.get("obs_normalizer._mean")
+        std = sd.get("obs_normalizer._std")
+    elif isinstance(ckpt.get("model_state_dict"), dict):
+        sd = ckpt["model_state_dict"]
+        prefix = "actor." if any(k.startswith("actor.") for k in sd) else "actor_mlp."
+        mean = sd.get("actor_obs_normalizer._mean")
+        std = sd.get("actor_obs_normalizer._std")
+    else:
+        raise KeyError(f"Neither 'actor_state_dict' nor 'model_state_dict' found in {checkpoint_path}")
+
+    layer_indices = sorted(
+        {
+            int(k[len(prefix) :].split(".", 1)[0])
+            for k in sd
+            if k.startswith(prefix) and k.endswith(".weight")
+        }
+    )
+    if not layer_indices:
+        raise KeyError(f"No linear weights with prefix '{prefix}' found in {checkpoint_path}")
+
+    modules: list[nn.Module] = []
+    loaded_sd: dict[str, torch.Tensor] = {}
+    in_dim = int(sd[f"{prefix}{layer_indices[0]}.weight"].shape[1])
+    out_dim = int(sd[f"{prefix}{layer_indices[-1]}.weight"].shape[0])
+
+    for i, src_idx in enumerate(layer_indices):
+        w = sd[f"{prefix}{src_idx}.weight"]
+        b = sd[f"{prefix}{src_idx}.bias"]
+        lin = nn.Linear(int(w.shape[1]), int(w.shape[0]), bias=True)
+        seq_idx = len(modules)
+        modules.append(lin)
+        loaded_sd[f"{seq_idx}.weight"] = w
+        loaded_sd[f"{seq_idx}.bias"] = b
+        if i < len(layer_indices) - 1:
+            modules.append(act_cls())
+
+    mlp = nn.Sequential(*modules).to(device)
+    mlp.load_state_dict(loaded_sd)
+
+    norm_mean = mean.to(device=device, dtype=torch.float32) if isinstance(mean, torch.Tensor) else None
+    norm_std = std.to(device=device, dtype=torch.float32) if isinstance(std, torch.Tensor) else None
+    policy = _NormalizedActorPolicy(mlp=mlp, mean=norm_mean, std=norm_std, eps=1e-2).to(device)
+    policy.eval()
+    return policy, in_dim, out_dim
+
+
+class G1Sim2SimController:
+    """``config/robot/unitree_g1_<23dof|29dof>.yaml`` と ``config/env/g1_walk.yaml`` に準拠した Sim2Sim 制御器．"""
+
+    def __init__(
+        self,
+        robot_cfg_path: str | Path,
+        env_cfg_path: str | Path,
+    ) -> None:
+        with Path(robot_cfg_path).open(encoding="utf-8") as stream:
+            self.robot_cfg: dict[str, Any] = yaml.safe_load(stream)
+        with Path(env_cfg_path).open(encoding="utf-8") as stream:
+            self.env_cfg: dict[str, Any] = yaml.safe_load(stream)
+
+        self.joint_names: list[str] = list(self.robot_cfg["joint_names"])
+        self.num_actions = len(self.joint_names)
+        self.history_len = int(self.env_cfg.get("history_len", 5))
+        self.single_obs_dim = 16 + 3 * self.num_actions
+        self.num_obs = self.single_obs_dim * self.history_len
+
+        self.spawn_pos = np.asarray(self.robot_cfg.get("spawn_pos", [0.0, 0.0, 0.793]), dtype=np.float64)
+        self.spawn_quat = np.asarray(self.robot_cfg.get("spawn_quat", [1.0, 0.0, 0.0, 0.0]), dtype=np.float64)
+
+        default_angles = self.robot_cfg.get("default_joint_angles", {})
+        self.default_dof_pos = np.array(
+            [float(default_angles.get(name, 0.0)) for name in self.joint_names],
+            dtype=np.float64,
+        )
+
+        self.kp = _resolve_joint_param_array(
+            self.joint_names,
+            self.robot_cfg.get("joint_kp", {}),
+            float(self.robot_cfg.get("default_kp", 100.0)),
+        )
+        self.kd = _resolve_joint_param_array(
+            self.joint_names,
+            self.robot_cfg.get("joint_kd", {}),
+            float(self.robot_cfg.get("default_kd", 2.0)),
+        )
+        self.effort_limit = _resolve_joint_param_array(
+            self.joint_names,
+            self.robot_cfg.get("joint_effort_limit", {}),
+            float(self.robot_cfg.get("default_effort_limit", 88.0)),
+        )
+        self.action_scales = _resolve_joint_param_array(
+            self.joint_names,
+            self.robot_cfg.get("joint_action_scales", {}),
+            float(self.robot_cfg.get("default_action_scale", 0.22)),
+        )
+
+        obs_scales = self.env_cfg.get("obs_scales", {})
+        self.cmd_scale = float(obs_scales.get("commands", 1.0))
+        self.lin_vel_scale = float(obs_scales.get("lin_vel", 2.0))
+        self.ang_vel_scale = float(obs_scales.get("ang_vel", 0.25))
+        self.dof_pos_scale = float(obs_scales.get("dof_pos", 1.0))
+        self.dof_vel_scale = float(obs_scales.get("dof_vel", 0.05))
+
+        gait_cfg = self.env_cfg.get("gait", {})
+        period = float(gait_cfg.get("period", 0.6))
+        self.gait_freq = float(gait_cfg.get("frequency", 1.0 / max(1e-6, period)))
+
+        # MuJoCo モデルとの名前解決バッファ
+        self._qpos_adr = np.zeros(self.num_actions, dtype=np.int32)
+        self._dof_adr = np.zeros(self.num_actions, dtype=np.int32)
+        self._act_id = np.zeros(self.num_actions, dtype=np.int32)
+        self._dof_lower = np.full(self.num_actions, -math.pi, dtype=np.float64)
+        self._dof_upper = np.full(self.num_actions, math.pi, dtype=np.float64)
+        self._sensor_adr: dict[str, int] = {}
+
+        # 状態バッファ
+        self.last_actions = np.zeros(self.num_actions, dtype=np.float64)
+        self.target_dof_pos = self.default_dof_pos.copy()
+        self.gait_phase = 0.0
+        self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
+
+    def bind_mujoco_model(self, mj_model: mujoco.MjModel) -> None:
+        """設定 YAML に定義された実関節およびセンサを MuJoCo モデル上の ID へ名前解決する．"""
+        joint_to_act: dict[int, int] = {}
+        for a_id in range(mj_model.nu):
+            if int(mj_model.actuator_trntype[a_id]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+                j_id = int(mj_model.actuator_trnid[a_id, 0])
+                joint_to_act[j_id] = a_id
+
+        for idx, jname in enumerate(self.joint_names):
+            j_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+            if j_id < 0:
+                raise RuntimeError(f"Joint '{jname}' not found in MuJoCo model.")
+            if j_id not in joint_to_act:
+                raise RuntimeError(f"No actuator bound to joint '{jname}' in MuJoCo model.")
+            self._qpos_adr[idx] = int(mj_model.jnt_qposadr[j_id])
+            self._dof_adr[idx] = int(mj_model.jnt_dofadr[j_id])
+            self._act_id[idx] = int(joint_to_act[j_id])
+            if bool(mj_model.jnt_limited[j_id]):
+                self._dof_lower[idx] = float(mj_model.jnt_range[j_id, 0])
+                self._dof_upper[idx] = float(mj_model.jnt_range[j_id, 1])
+
+        self._sensor_adr.clear()
+        for sname in ("imu_quat", "imu_gyro", "frame_pos", "frame_vel"):
+            sid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SENSOR, sname)
+            if sid >= 0:
+                self._sensor_adr[sname] = int(mj_model.sensor_adr[sid])
+
+    def reset_state(
+        self,
+        mj_model: mujoco.MjModel,
+        mj_data: mujoco.MjData,
+        command: np.ndarray,
+    ) -> None:
+        """G1 を初期スポーン位置・立位関節角に配置し，観測履歴バッファを同期する．"""
+        mj_data.qpos[:] = 0.0
+        mj_data.qvel[:] = 0.0
+        mj_data.ctrl[:] = 0.0
+        mj_data.qpos[0:3] = self.spawn_pos
+        mj_data.qpos[3:7] = self.spawn_quat
+        mj_data.qpos[self._qpos_adr] = self.default_dof_pos
+        mujoco.mj_forward(mj_model, mj_data)
+
+        self.last_actions.fill(0.0)
+        self.target_dof_pos[:] = self.default_dof_pos
+        self.gait_phase = 0.0
+        single_obs = self.compute_single_obs(mj_data, command)
+        for h in range(self.history_len):
+            self.obs_history[h, :] = single_obs
+
+    def read_base_state(self, mj_data: mujoco.MjData) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """現在のベース位置・クォータニオン・局所線形速度・局所角速度を返す．"""
+        sdata = mj_data.sensordata
+        if "frame_pos" in self._sensor_adr:
+            p_adr = self._sensor_adr["frame_pos"]
+            base_pos = np.asarray(sdata[p_adr : p_adr + 3], dtype=np.float64)
+        else:
+            base_pos = np.asarray(mj_data.qpos[0:3], dtype=np.float64)
+
+        if "imu_quat" in self._sensor_adr:
+            q_adr = self._sensor_adr["imu_quat"]
+            base_quat = np.asarray(sdata[q_adr : q_adr + 4], dtype=np.float64)
+        else:
+            base_quat = np.asarray(mj_data.qpos[3:7], dtype=np.float64)
+
+        if "frame_vel" in self._sensor_adr:
+            v_adr = self._sensor_adr["frame_vel"]
+            world_lin_vel = np.asarray(sdata[v_adr : v_adr + 3], dtype=np.float64)
+        else:
+            world_lin_vel = np.asarray(mj_data.qvel[0:3], dtype=np.float64)
+
+        if "imu_gyro" in self._sensor_adr:
+            g_adr = self._sensor_adr["imu_gyro"]
+            local_ang_vel = np.asarray(sdata[g_adr : g_adr + 3], dtype=np.float64)
+        else:
+            local_ang_vel = np.asarray(mj_data.qvel[3:6], dtype=np.float64)
+
+        local_lin_vel = quat_rotate_inverse_np(base_quat, world_lin_vel)
+        return base_pos, base_quat, local_lin_vel, local_ang_vel
+
+    def compute_single_obs(self, mj_data: mujoco.MjData, command: np.ndarray) -> np.ndarray:
+        """現在の 1 フレーム分 Actor 観測ベクトル（16 + 3 * num_actions 次元）を計算する．"""
+        _, base_quat, local_lin_vel, local_ang_vel = self.read_base_state(mj_data)
+        projected_gravity = get_gravity_orientation_np(base_quat)
+
+        dof_pos = np.asarray(mj_data.qpos[self._qpos_adr], dtype=np.float64)
+        dof_vel = np.asarray(mj_data.qvel[self._dof_adr], dtype=np.float64)
+
+        cmd = np.asarray(command, dtype=np.float64).reshape(3)
+        is_standing = float(np.linalg.norm(cmd)) < 1e-3
+        if is_standing:
+            clock = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+        else:
+            sin_l = math.sin(self.gait_phase)
+            cos_l = math.cos(self.gait_phase)
+            sin_r = math.sin(self.gait_phase + math.pi)
+            cos_r = math.cos(self.gait_phase + math.pi)
+            clock = np.array([sin_l, cos_l, sin_r, cos_r], dtype=np.float64)
+
+        single_obs = np.concatenate(
+            [
+                cmd * self.cmd_scale,
+                projected_gravity,
+                local_ang_vel * self.ang_vel_scale,
+                local_lin_vel * self.lin_vel_scale,
+                (dof_pos - self.default_dof_pos) * self.dof_pos_scale,
+                dof_vel * self.dof_vel_scale,
+                self.last_actions,
+                clock,
+            ]
+        )
+        return single_obs.astype(np.float32)
+
+    def infer_action(
+        self,
+        policy: nn.Module,
+        device: torch.device,
+        command: np.ndarray,
+        control_dt: float,
+    ) -> np.ndarray:
+        """現在の観測履歴からポリシー推論を行い目標関節角と歩行位相を更新する．"""
+        obs_flat = torch.from_numpy(self.obs_history.reshape(1, -1)).to(device=device, dtype=torch.float32)
+        with torch.no_grad():
+            raw_action = policy(obs_flat).squeeze(0).detach().cpu().numpy().astype(np.float64)
+
+        clipped_action = np.clip(raw_action, -10.0, 10.0)
+        self.last_actions = clipped_action
+        target = self.default_dof_pos + self.action_scales * clipped_action
+        self.target_dof_pos = np.clip(target, self._dof_lower, self._dof_upper)
+
+        cmd_norm = float(np.linalg.norm(np.asarray(command, dtype=np.float64).reshape(3)))
+        if cmd_norm >= 1e-3:
+            self.gait_phase = (self.gait_phase + 2.0 * math.pi * self.gait_freq * control_dt) % (2.0 * math.pi)
+        else:
+            self.gait_phase = 0.0
+        return self.target_dof_pos
+
+    def push_next_observation(self, mj_data: mujoco.MjData, command: np.ndarray) -> None:
+        """次ステップ用の単フレーム観測を履歴バッファ末尾へプッシュする．"""
+        single_obs = self.compute_single_obs(mj_data, command)
+        self.obs_history = np.roll(self.obs_history, shift=-1, axis=0)
+        self.obs_history[-1, :] = single_obs
+
+    def apply_pd_control(self, mj_data: mujoco.MjData) -> None:
+        """実関節に PD 制御トルクを印加し，ダミー関節アクチュエータは 0 維持する．"""
+        q = np.asarray(mj_data.qpos[self._qpos_adr], dtype=np.float64)
+        dq = np.asarray(mj_data.qvel[self._dof_adr], dtype=np.float64)
+        tau = self.kp * (self.target_dof_pos - q) - self.kd * dq
+        tau = np.clip(tau, -self.effort_limit, self.effort_limit)
+        mj_data.ctrl[:] = 0.0
+        mj_data.ctrl[self._act_id] = tau
+
+
+class ElasticBand:
+    """転倒防止・立位制御デバッグ用の仮想バネ・ダンパ支持機構．"""
+
+    def __init__(
+        self,
+        anchor: tuple[float, float, float] = (0.0, 0.0, 2.2),
+        length: float = 0.80,
+        stiffness: float = 650.0,
+        damping: float = 65.0,
+        enable: bool = True,
+    ) -> None:
+        self.point = np.array(anchor, dtype=np.float64)
+        self.length = float(length)
+        self.stiffness = float(stiffness)
+        self.damping = float(damping)
+        self.enable = bool(enable)
+
+    def advance(self, pos: np.ndarray, vel: np.ndarray) -> np.ndarray:
+        """現在位置・速度に対する 3 次元支持力 [N] を計算する．"""
+        delta = self.point - np.asarray(pos, dtype=np.float64)
+        distance = float(np.linalg.norm(delta))
+        if distance < 1e-6:
+            return np.zeros(3, dtype=np.float64)
+        direction = delta / distance
+        vel_proj = float(np.dot(np.asarray(vel, dtype=np.float64), direction))
+        force_mag = self.stiffness * (distance - self.length) - self.damping * vel_proj
+        return force_mag * direction
+
+    def apply_to_data(self, mj_data: mujoco.MjData, body_id: int) -> None:
+        """有効時は支持力を印加し，無効時は残留外力をゼロクリアする．"""
+        if body_id <= 0:
+            return
+        if self.enable:
+            mj_data.xfrc_applied[body_id, :3] = self.advance(
+                mj_data.xpos[body_id],
+                mj_data.cvel[body_id, 3:6],
+            )
+        else:
+            mj_data.xfrc_applied[body_id, :3] = 0.0
+
+    def key_callback(self, key: int) -> None:
+        """MuJoCo/GLFW キー操作（7/8/9）で吊り下げ長と有効状態を制御する．"""
+        try:
+            glfw = mujoco.glfw.glfw
+        except Exception:
+            return
+        if key in (glfw.KEY_7, glfw.KEY_KP_7):
+            self.length = max(0.1, self.length - 0.1)
+        elif key in (glfw.KEY_8, glfw.KEY_KP_8):
+            self.length += 0.1
+        elif key in (glfw.KEY_9, glfw.KEY_KP_9):
+            self.enable = not self.enable
+
+
+def resolve_band_body_id(mj_model: mujoco.MjModel) -> int:
+    """仮想吊り下げ力を印加する胴体ボディ ID を解決する．"""
+    for bname in ("torso_link", "pelvis", "base_link"):
+        bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, bname)
+        if bid > 0:
+            return int(bid)
+    return 1
+
+
+@dataclass
+class TeleopCommandState:
+    """``--teleop`` キーボード操作の状態機械．
+
+    既定では ``policy_active=False``（待機）で開始し，``P`` キー押下で初めて起動する．
+    """
+
+    fwd_speed: float = 0.60
+    bwd_speed: float = 0.40
+    lat_speed: float = 0.30
+    yaw_speed: float = 0.60
+    min_speed: float = 0.10
+    max_fwd_speed: float = 1.00
+    max_bwd_speed: float = 0.60
+    max_lat_speed: float = 0.40
+    max_yaw_speed: float = 0.80
+    adjust_rate: float = 0.50  # [unit / s]
+    policy_active: bool = False
+    emergency_stop: bool = False
+
+    def toggle_policy(self) -> bool:
+        """ポリシー起動 / 一時停止状態を切り替える．"""
+        self.policy_active = not self.policy_active
+        return self.policy_active
+
+    def trigger_emergency_stop(self) -> None:
+        """緊急停止（タスクキル要求）フラグを立てる．"""
+        self.emergency_stop = True
+        self.policy_active = False
+
+    def update(self, pressed_keys: set[str], dt: float) -> np.ndarray:
+        """現在押し続けられているキー集合から速度設定更新と目標コマンド [vx, vy, wz] を返す．"""
+        keys = {k.lower() for k in pressed_keys}
+        speed_delta = 0.0
+        if "r" in keys and "f" not in keys:
+            speed_delta = self.adjust_rate * dt
+        elif "f" in keys and "r" not in keys:
+            speed_delta = -self.adjust_rate * dt
+
+        if speed_delta != 0.0:
+            if "w" in keys:
+                self.fwd_speed = min(self.max_fwd_speed, max(self.min_speed, self.fwd_speed + speed_delta))
+            if "s" in keys:
+                self.bwd_speed = min(self.max_bwd_speed, max(self.min_speed, self.bwd_speed + speed_delta))
+            if "a" in keys or "d" in keys:
+                self.lat_speed = min(self.max_lat_speed, max(self.min_speed, self.lat_speed + speed_delta))
+            if "q" in keys or "e" in keys:
+                self.yaw_speed = min(self.max_yaw_speed, max(self.min_speed, self.yaw_speed + speed_delta))
+
+        vx = (self.fwd_speed if "w" in keys else 0.0) - (self.bwd_speed if "s" in keys else 0.0)
+        vy = (self.lat_speed if "a" in keys else 0.0) - (self.lat_speed if "d" in keys else 0.0)
+        wz = (self.yaw_speed if "q" in keys else 0.0) - (self.yaw_speed if "e" in keys else 0.0)
+        return np.array([vx, vy, wz], dtype=np.float64)
