@@ -219,13 +219,22 @@ def _load_joint_limits_from_mjcf(mjcf_path: Path, joint_names: list[str]) -> tup
 class TelemetryRecorder:
     """実機デプロイ中の 50 Hz センサ・推論・指令テレメトリを記録し `.npz` へ保存する．"""
 
-    def __init__(self, robot_model: str, joint_names: list[str], kp: np.ndarray, kd: np.ndarray, default_dof_pos: np.ndarray) -> None:
+    def __init__(
+        self,
+        robot_model: str,
+        joint_names: list[str],
+        kp: np.ndarray,
+        kd: np.ndarray,
+        default_dof_pos: np.ndarray,
+        include_actor_lin_vel: bool = False,
+    ) -> None:
         self.meta: dict[str, Any] = {
             "robot_model": np.array([robot_model]),
             "joint_names": np.array(joint_names),
             "kp": np.asarray(kp, dtype=np.float64),
             "kd": np.asarray(kd, dtype=np.float64),
             "default_dof_pos": np.asarray(default_dof_pos, dtype=np.float64),
+            "include_actor_lin_vel": np.array([bool(include_actor_lin_vel)], dtype=bool),
         }
         self._cols: dict[str, list[Any]] = {
             "wall_time": [],
@@ -299,6 +308,7 @@ def analyze_telemetry_log(log_path: Path) -> int:
 
     with np.load(log_path, allow_pickle=False) as data:
         robot_model = str(data["robot_model"][0])
+        include_actor_lin_vel = bool(data["include_actor_lin_vel"][0]) if "include_actor_lin_vel" in data.files else True
         joint_names = [str(x) for x in data["joint_names"]]
         default_q = data["default_dof_pos"]
         wall_time = data["wall_time"]
@@ -315,7 +325,10 @@ def analyze_telemetry_log(log_path: Path) -> int:
         imu_gyro = data["imu_gyro"]
         sec_quat = data["secondary_imu_quat"]
         dof_pos = data["dof_pos"]
+        dof_vel = data["dof_vel"]
         dof_tau = data["dof_tau_est"]
+        kp_arr = data["kp"]
+        kd_arr = data["kd"]
         target_q = data["target_dof_pos"]
         raw_act = data["raw_actions"]
 
@@ -352,11 +365,14 @@ def analyze_telemetry_log(log_path: Path) -> int:
         f"odom={float(np.mean((odom_age >= 0.0) & (odom_age <= 0.15)) * 100.0):.1f}%, "
         f"sec_imu={float(np.mean((sec_age >= 0.0) & (sec_age <= 0.15)) * 100.0):.1f}%"
     )
-    print(
-        f"  Actor lin_vel Source     [%] : zero={float(np.mean(lv_src == LIN_VEL_CODE_ZERO) * 100.0):.1f}%, "
-        f"sport={float(np.mean(lv_src == LIN_VEL_CODE_SPORTMODE) * 100.0):.1f}%, "
-        f"odom={float(np.mean(lv_src == LIN_VEL_CODE_ODOM) * 100.0):.1f}%"
-    )
+    if include_actor_lin_vel:
+        print(
+            f"  Actor lin_vel Source     [%] : zero={float(np.mean(lv_src == LIN_VEL_CODE_ZERO) * 100.0):.1f}%, "
+            f"sport={float(np.mean(lv_src == LIN_VEL_CODE_SPORTMODE) * 100.0):.1f}%, "
+            f"odom={float(np.mean(lv_src == LIN_VEL_CODE_ODOM) * 100.0):.1f}% (LEGACY lin_vel active)"
+        )
+    else:
+        print("  Actor lin_vel Usage          : excluded (Asymmetric Actor-Critic; Critic-only privileged)")
 
     if np.any(def_mask):
         def_rpy = rpy_deg[def_mask]
@@ -385,22 +401,25 @@ def analyze_telemetry_log(log_path: Path) -> int:
         )
 
         print("-" * 76)
-        print("  Per-Joint RUNNING_POLICY Summary (def -> mean_q, track_rmse, |act|>=9.9, |tau|_max)")
+        print("  Per-Joint RUNNING_POLICY Summary (def -> mean_q, track_rmse, |act|>=9.9, drop, |tau|_max)")
         for idx, jname in enumerate(joint_names):
             if not any(
                 k in jname for k in ("hip_pitch", "hip_roll", "knee", "ankle", "waist_yaw", "shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow")
             ):
                 continue
             q_pol = dof_pos[pol_mask, idx]
+            dq_pol = dof_vel[pol_mask, idx]
             tgt_pol = target_q[pol_mask, idx]
             act_pol = raw_act[pol_mask, idx]
             tau_pol = dof_tau[pol_mask, idx]
+            pred_pol = float(kp_arr[idx]) * (tgt_pol - q_pol) - float(kd_arr[idx]) * dq_pol
+            drop_pct = float(np.mean((np.abs(pred_pol) > 10.0) & (np.abs(tau_pol) < 1.0)) * 100.0)
             rmse_q = float(np.sqrt(np.mean((tgt_pol - q_pol) ** 2)))
             sat_pct = float(np.mean(np.abs(act_pol) >= 9.9) * 100.0)
             tau_max = float(np.max(np.abs(tau_pol)))
             print(
                 f"    {jname:27s}: def={default_q[idx]:+.3f}, mean_q={float(np.mean(q_pol)):+.3f}, "
-                f"rmse={rmse_q:.3f}, sat={sat_pct:5.1f}%, tau_max={tau_max:5.2f} Nm"
+                f"rmse={rmse_q:.3f}, sat={sat_pct:5.1f}%, drop={drop_pct:5.1f}%, tau_max={tau_max:5.2f} Nm"
             )
     print("=" * 76)
     return 0
@@ -469,7 +488,9 @@ class G1RealDeployer:
         self.inactive_slots = sorted(set(range(G1_NUM_MOTORS)) - set(self.dds_slots.tolist()))
 
         self.history_len = int(self.env_cfg.get("history_len", 5))
-        self.single_obs_dim = 16 + 3 * self.num_actions
+        obs_cfg = self.env_cfg.get("obs", {})
+        self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
+        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
         self.num_obs = self.single_obs_dim * self.history_len
 
         default_angles = self.robot_cfg.get("default_joint_angles", {})
@@ -526,10 +547,27 @@ class G1RealDeployer:
 
         self.device = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
         self.policy, obs_dim, act_dim = load_actor_policy(checkpoint_path, train_cfg=train_cfg, device=self.device)
-        if obs_dim != self.num_obs or act_dim != self.num_actions:
-            raise ValueError(
-                f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch {self.robot_model} ({self.num_obs} -> {self.num_actions})."
+        no_lv_dim = (13 + 3 * self.num_actions) * self.history_len
+        with_lv_dim = (16 + 3 * self.num_actions) * self.history_len
+        if obs_dim == no_lv_dim:
+            self.include_actor_lin_vel = False
+        elif obs_dim == with_lv_dim:
+            self.include_actor_lin_vel = True
+            print(
+                f"CAUTION: Legacy checkpoint expects actor lin_vel (obs_dim={obs_dim}); "
+                "real G1 may lack sportmode/odom and fall back to zero lin_vel.",
+                file=sys.stderr,
             )
+        else:
+            raise ValueError(
+                f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch {self.robot_model} ({no_lv_dim} or {with_lv_dim} -> {self.num_actions})."
+            )
+        if act_dim != self.num_actions:
+            raise ValueError(
+                f"Checkpoint action dim ({act_dim}) mismatch {self.robot_model} ({self.num_actions})."
+            )
+        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
+        self.num_obs = self.single_obs_dim * self.history_len
 
         self.crc = CRC()
         self.remote_parser = WirelessRemoteParser()
@@ -566,7 +604,14 @@ class G1RealDeployer:
 
         self.log_dir = log_dir
         self.recorder = (
-            TelemetryRecorder(self.robot_model, self.joint_names, self.kp, self.kd, self.default_dof_pos)
+            TelemetryRecorder(
+                self.robot_model,
+                self.joint_names,
+                self.kp,
+                self.kd,
+                self.default_dof_pos,
+                include_actor_lin_vel=self.include_actor_lin_vel,
+            )
             if log_dir is not None
             else None
         )
@@ -687,7 +732,7 @@ class G1RealDeployer:
             and (now_mono - self.odom_vel_mono) <= fresh_limit
         ):
             return quat_rotate_inverse_np(base_quat, self.odom_vel_world), LIN_VEL_CODE_ODOM
-        if not self._warned_zero_lin_vel and self.state != DeployState.ZERO_TORQUE:
+        if self.include_actor_lin_vel and not self._warned_zero_lin_vel and self.state != DeployState.ZERO_TORQUE:
             print(
                 f"WARNING: No fresh velocity on '{TOPIC_SPORTMODE}'/'{TOPIC_ODOMMODE}'; using zero lin_vel fallback.",
             )
@@ -703,7 +748,7 @@ class G1RealDeployer:
         dof_pos: np.ndarray,
         dof_vel: np.ndarray,
     ) -> np.ndarray:
-        """実機センサ値から 1 フレーム Actor 観測ベクトル（16 + 3 * num_actions 次元）を構築する．"""
+        """実機センサ値から 1 フレーム Actor 観測ベクトル（(13|16) + 3 * num_actions 次元）を構築する．"""
         projected_gravity = get_gravity_orientation_np(base_quat)
         cmd = np.asarray(command, dtype=np.float64).reshape(3)
         if float(np.linalg.norm(cmd)) < 1e-3:
@@ -719,18 +764,22 @@ class G1RealDeployer:
                 dtype=np.float64,
             )
 
-        return np.concatenate(
+        parts = [
+            cmd * self.cmd_scale,
+            projected_gravity,
+            local_ang_vel * self.ang_vel_scale,
+        ]
+        if self.include_actor_lin_vel:
+            parts.append(local_lin_vel * self.lin_vel_scale)
+        parts.extend(
             [
-                cmd * self.cmd_scale,
-                projected_gravity,
-                local_ang_vel * self.ang_vel_scale,
-                local_lin_vel * self.lin_vel_scale,
                 (dof_pos - self.default_dof_pos) * self.dof_pos_scale,
                 dof_vel * self.dof_vel_scale,
                 self.last_actions,
                 clock,
             ]
-        ).astype(np.float32)
+        )
+        return np.concatenate(parts).astype(np.float32)
 
     def pack_motor_cmd(
         self,

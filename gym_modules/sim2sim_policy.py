@@ -180,7 +180,9 @@ class G1Sim2SimController:
         self.joint_names: list[str] = list(self.robot_cfg["joint_names"])
         self.num_actions = len(self.joint_names)
         self.history_len = int(self.env_cfg.get("history_len", 5))
-        self.single_obs_dim = 16 + 3 * self.num_actions
+        obs_cfg = self.env_cfg.get("obs", {})
+        self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
+        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
         self.num_obs = self.single_obs_dim * self.history_len
 
         self.spawn_pos = np.asarray(self.robot_cfg.get("spawn_pos", [0.0, 0.0, 0.793]), dtype=np.float64)
@@ -236,6 +238,23 @@ class G1Sim2SimController:
         self.last_actions = np.zeros(self.num_actions, dtype=np.float64)
         self.target_dof_pos = self.default_dof_pos.copy()
         self.gait_phase = 0.0
+        self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
+
+    def configure_for_policy_in_dim(self, in_dim: int) -> None:
+        """チェックポイント入力次元に応じて Actor の線形速度有無（13/16 基底）を自動整合する．"""
+        no_lv_dim = (13 + 3 * self.num_actions) * self.history_len
+        with_lv_dim = (16 + 3 * self.num_actions) * self.history_len
+        if in_dim == no_lv_dim:
+            self.include_actor_lin_vel = False
+        elif in_dim == with_lv_dim:
+            self.include_actor_lin_vel = True
+        else:
+            raise ValueError(
+                f"Checkpoint obs_dim ({in_dim}) does not match {self.num_actions}-DOF "
+                f"history_len={self.history_len} expected dims ({no_lv_dim} or {with_lv_dim})."
+            )
+        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
+        self.num_obs = self.single_obs_dim * self.history_len
         self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
 
     def bind_mujoco_model(self, mj_model: mujoco.MjModel) -> None:
@@ -318,7 +337,7 @@ class G1Sim2SimController:
         return base_pos, base_quat, local_lin_vel, local_ang_vel
 
     def compute_single_obs(self, mj_data: mujoco.MjData, command: np.ndarray) -> np.ndarray:
-        """現在の 1 フレーム分 Actor 観測ベクトル（16 + 3 * num_actions 次元）を計算する．"""
+        """現在の 1 フレーム分 Actor 観測ベクトル（(13|16) + 3 * num_actions 次元）を計算する．"""
         _, base_quat, local_lin_vel, local_ang_vel = self.read_base_state(mj_data)
         projected_gravity = get_gravity_orientation_np(base_quat)
 
@@ -336,18 +355,22 @@ class G1Sim2SimController:
             cos_r = math.cos(self.gait_phase + math.pi)
             clock = np.array([sin_l, cos_l, sin_r, cos_r], dtype=np.float64)
 
-        single_obs = np.concatenate(
+        parts = [
+            cmd * self.cmd_scale,
+            projected_gravity,
+            local_ang_vel * self.ang_vel_scale,
+        ]
+        if self.include_actor_lin_vel:
+            parts.append(local_lin_vel * self.lin_vel_scale)
+        parts.extend(
             [
-                cmd * self.cmd_scale,
-                projected_gravity,
-                local_ang_vel * self.ang_vel_scale,
-                local_lin_vel * self.lin_vel_scale,
                 (dof_pos - self.default_dof_pos) * self.dof_pos_scale,
                 dof_vel * self.dof_vel_scale,
                 self.last_actions,
                 clock,
             ]
         )
+        single_obs = np.concatenate(parts)
         return single_obs.astype(np.float32)
 
     def infer_action(

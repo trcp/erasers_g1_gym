@@ -48,6 +48,10 @@ gait:
   feet_distance_range: [0.17, 0.30]
   arm_swing_amp: 0.25
 
+# 観測構成設定（Asymmetric Actor-Critic: Actor から実機未取得の線形速度を除外）
+obs:
+  include_actor_lin_vel: false
+
 # 観測スケーリング係数
 obs_scales:
   commands: 1.0
@@ -59,24 +63,38 @@ obs_scales:
 # ドメインランダマイゼーション設定
 domain_rand:
   randomize_friction: true
-  friction_range: [0.4, 1.2]
+  friction_range: [0.25, 1.25]
   randomize_pd_gains: true
-  kp_range: [0.9, 1.1]
-  kd_range: [0.9, 1.1]
+  kp_range: [0.85, 1.15]
+  kd_range: [0.80, 1.25]
+  randomize_base_mass: true
+  added_mass_range: [-1.0, 3.0]
+  randomize_com_displacement: true
+  com_displacement_range: [-0.03, 0.03]
+  randomize_armature: true
+  armature_scale_range: [0.7, 1.5]
+  randomize_damping: true
+  damping_scale_range: [0.7, 1.5]
+  randomize_action_delay: true
+  max_delay_steps: 1
   push_robots: true
   push_interval_s: 6.0
-  max_push_vel_xy: 0.35
+  max_push_vel_xy: 0.80
   push_recovery_duration_s: 1.8
   randomize_init_pose: true
-  init_roll_pitch_range: 0.05
+  init_roll_pitch_range: 0.08
   init_yaw_range: 3.14159
   init_dof_pos_noise: 0.05
   add_noise: true
+  ang_vel_noise: 0.15
+  gravity_noise: 0.03
+  dof_pos_noise: 0.015
+  dof_vel_noise: 0.40
 
 # カリキュラム学習設定（指定イテレーション到達後に目標速度範囲を段階拡張）
 curriculum:
   enable_velocity_curriculum: true
-  upgrade_iteration: 3000
+  upgrade_iteration: 1000
 
 # 報酬ウェイト設定（実装側で全項に dt=0.02 を乗算し PPO スケールを安定化）
 rewards:
@@ -89,6 +107,9 @@ rewards:
   pelvis_orientation_l2: -0.5
   body_ang_vel: -0.05
   stand_still: -1.0
+  upper_body_deviation_l2: -2.0
+  arm_pitch_swing_tracking_l2: -0.5
+  torque_saturation_l2: -0.5
   foot_clearance: -1.0
   foot_slip: -0.25
   soft_landing: -0.001
@@ -110,16 +131,16 @@ rewards:
     knee: 0.5
     ankle_pitch: 0.15
     ankle_roll: 0.10
-    waist_yaw: 0.15
-    waist_roll: 0.10
-    waist_pitch: 0.10
+    waist_yaw: 0.12
+    waist_roll: 0.08
+    waist_pitch: 0.08
     shoulder_pitch: 0.15
-    shoulder_roll: 0.10
-    shoulder_yaw: 0.10
-    elbow: 0.10
-    wrist_roll: 0.10
-    wrist_pitch: 0.10
-    wrist_yaw: 0.10
+    shoulder_roll: 0.08
+    shoulder_yaw: 0.08
+    elbow: 0.08
+    wrist_roll: 0.08
+    wrist_pitch: 0.08
+    wrist_yaw: 0.08
   pose_std_running:
     hip_pitch: 0.5
     hip_roll: 0.25
@@ -127,16 +148,16 @@ rewards:
     knee: 0.5
     ankle_pitch: 0.25
     ankle_roll: 0.10
-    waist_yaw: 0.25
-    waist_roll: 0.10
-    waist_pitch: 0.10
+    waist_yaw: 0.20
+    waist_roll: 0.08
+    waist_pitch: 0.08
     shoulder_pitch: 0.25
-    shoulder_roll: 0.10
-    shoulder_yaw: 0.10
-    elbow: 0.10
-    wrist_roll: 0.10
-    wrist_pitch: 0.10
-    wrist_yaw: 0.10
+    shoulder_roll: 0.08
+    shoulder_yaw: 0.08
+    elbow: 0.08
+    wrist_roll: 0.08
+    wrist_pitch: 0.08
+    wrist_yaw: 0.08
 
 # 終了条件設定
 termination:

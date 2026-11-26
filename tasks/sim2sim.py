@@ -411,6 +411,7 @@ def main() -> int:
     policy, obs_dim, act_dim = load_actor_policy(ckpt_path, train_cfg=train_cfg, device=device)
 
     controller = G1Sim2SimController(robot_cfg_path=robot_cfg_path, env_cfg_path=env_cfg_path)
+    controller.configure_for_policy_in_dim(obs_dim)
     if obs_dim != controller.num_obs or act_dim != controller.num_actions:
         raise ValueError(
             f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch G1Sim2SimController ({controller.num_obs} -> {controller.num_actions})."
