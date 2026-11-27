@@ -408,7 +408,10 @@ class UnitreeG1(VecEnv):
             self._action_idx_tensor = torch.tensor(self._action_indices, device=self.device, dtype=torch.long)
             self.num_actions = len(self._action_indices)
             self._squat_relax_act_mask = torch.tensor(
-                ["hip_pitch" in self._joint_names[i] or "knee" in self._joint_names[i] for i in self._action_indices]
+                [
+                    any(k in self._joint_names[i] for k in ("hip_pitch", "knee", "ankle_pitch"))
+                    for i in self._action_indices
+                ]
                 if self._joint_names
                 else [False] * self.num_actions,
                 device=self.device,
@@ -424,8 +427,8 @@ class UnitreeG1(VecEnv):
             self.height_curriculum_iters = max(1, int(height_cfg.get("curriculum_iters", 3000)))
             self.vel_weight_min_scale = float(height_cfg.get("vel_weight_min_scale", 0.5))
             self.vel_sigma_max_scale = float(height_cfg.get("vel_sigma_max_scale", 2.0))
-            self.squat_pose_std_threshold = float(height_cfg.get("squat_pose_std_threshold", 0.04))
-            self.squat_pose_std_min = float(height_cfg.get("squat_pose_std_min", 0.65))
+            self.squat_pose_std_threshold = float(height_cfg.get("squat_pose_std_threshold", 0.02))
+            self.squat_pose_std_min = float(height_cfg.get("squat_pose_std_min", 1.0))
 
             obs_cfg = self.env_cfg.get("obs", {})
             self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
@@ -2138,8 +2141,11 @@ class UnitreeG1(VecEnv):
             vel_w_scale = 1.0 - (1.0 - self.vel_weight_min_scale) * crouch_alpha
             r_track_lin = torch.exp(-(xy_vel_err + 2.0 * z_vel_err) / (0.25 * sigma_scale)) * vel_w_scale
             r_track_ang = torch.exp(-(wz_err + 0.05 * wxy_err) / (0.5 * sigma_scale)) * vel_w_scale
-            r_track_base_height = torch.exp(-torch.square(base_h - self.height_commands) / (0.04**2))
-            p_base_height = torch.square(base_h - self.height_commands)
+            height_err_sq = torch.square(base_h - self.height_commands)
+            r_track_base_height = 0.5 * torch.exp(-height_err_sq / (0.12**2)) + 0.5 * torch.exp(
+                -height_err_sq / (0.04**2)
+            )
+            p_base_height = height_err_sq
         else:
             r_track_lin = torch.exp(-(xy_vel_err + 2.0 * z_vel_err) / 0.25)
             r_track_ang = torch.exp(-(wz_err + 0.05 * wxy_err) / 0.5)
@@ -2197,7 +2203,26 @@ class UnitreeG1(VecEnv):
         p_body_ang_vel = torch.sum(torch.square(self.torso_ang_vel[:, :2]), dim=1)
 
         # 6. 静止時関節偏差ペナルティ（stand_still）および上半身維持・トルク飽和抑止
-        p_stand_still = torch.sum(torch.square(dof_err_act), dim=1) * stand_float
+        #    しゃがみ指令有効かつしゃがみ姿勢要求時は矢状面脚関節（hip_pitch/knee/ankle_pitch）の位置偏差罰を外し，
+        #    非矢状関節の姿勢維持と脚関節角速度抑制のみを課す．
+        if (
+            self.enable_height_cmd
+            and self._squat_relax_act_mask is not None
+            and bool(self._squat_relax_act_mask.any())
+        ):
+            is_squat_stand = (
+                self.height_commands < (self.nominal_base_height - self.squat_pose_std_threshold)
+            ).unsqueeze(1)
+            stand_pos_weight = (~(is_squat_stand & self._squat_relax_act_mask.unsqueeze(0))).float()
+            p_stand_still = (
+                torch.sum(
+                    stand_pos_weight * torch.square(dof_err_act) + 0.05 * torch.square(self.dof_vel[:, act_idx]),
+                    dim=1,
+                )
+                * stand_float
+            )
+        else:
+            p_stand_still = torch.sum(torch.square(dof_err_act), dim=1) * stand_float
         if self._arm_static_idx_tensor is not None and self._arm_static_idx_tensor.numel() > 0:
             p_upper_body_dev = torch.sum(torch.square(dof_err[:, self._arm_static_idx_tensor]), dim=1)
         else:

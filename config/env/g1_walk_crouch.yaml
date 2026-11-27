@@ -27,9 +27,9 @@ commands:
   deadband_lin_vel_x: 0.15
   deadband_lin_vel_y: 0.08
   deadband_ang_vel_yaw: 0.08
-  standing_prob: 0.18
-  forward_prob: 0.22
-  backward_prob: 0.18
+  standing_prob: 0.22
+  forward_prob: 0.20
+  backward_prob: 0.16
   lateral_prob: 0.15
   turn_prob: 0.15
   omni_prob: 0.12
@@ -44,8 +44,8 @@ height_commands:
   curriculum_iters: 3000
   vel_weight_min_scale: 0.5
   vel_sigma_max_scale: 2.0
-  squat_pose_std_threshold: 0.04
-  squat_pose_std_min: 0.65
+  squat_pose_std_threshold: 0.02
+  squat_pose_std_min: 1.0
 
 # 二足歩容・基準姿勢パラメータ（Unitree G1 仕様準拠）
 gait:
@@ -120,7 +120,7 @@ curriculum:
 rewards:
   track_linear_velocity: 1.5
   track_angular_velocity: 1.5
-  track_base_height: 1.5
+  track_base_height: 2.0
   pose: 1.0
   foot_gait: 0.5
   alive: 0.1
@@ -138,7 +138,7 @@ rewards:
   joint_acc_l2: -2.5e-7
   joint_pos_limits: -10.0
   joint_torques_l2: -1.0e-5
-  base_height_l2: 0.0
+  base_height_l2: -10.0
   feet_distance: -0.5
   termination_penalty: -200.0
   max_contact_force: 450.0
