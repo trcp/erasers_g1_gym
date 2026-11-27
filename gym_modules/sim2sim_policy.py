@@ -165,7 +165,7 @@ def load_actor_policy(
 
 
 class G1Sim2SimController:
-    """``config/robot/unitree_g1_<23dof|29dof>.yaml`` と ``config/env/g1_walk.yaml`` に準拠した Sim2Sim 制御器．"""
+    """``config/robot/unitree_g1_<23dof|29dof>.yaml`` と ``config/env/g1_walk*.yaml`` に準拠した Sim2Sim 制御器．"""
 
     def __init__(
         self,
@@ -178,12 +178,33 @@ class G1Sim2SimController:
             self.env_cfg: dict[str, Any] = yaml.safe_load(stream)
 
         self.joint_names: list[str] = list(self.robot_cfg["joint_names"])
-        self.num_actions = len(self.joint_names)
+        self.num_dofs = len(self.joint_names)
+        self.control_scope = str(self.env_cfg.get("control_scope", "full_body")).strip().lower()
+        if self.control_scope not in ("full_body", "lower_body"):
+            raise ValueError(f"Unsupported control_scope '{self.control_scope}' in env config.")
+        self.leg_indices: list[int] = [
+            idx for idx, name in enumerate(self.joint_names) if any(k in name for k in ("hip_", "knee", "ankle_"))
+        ]
+        self.action_indices = np.asarray(
+            self.leg_indices if self.control_scope == "lower_body" else list(range(self.num_dofs)),
+            dtype=np.int32,
+        )
+        self.num_actions = int(len(self.action_indices))
+
         self.history_len = int(self.env_cfg.get("history_len", 5))
         obs_cfg = self.env_cfg.get("obs", {})
         self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
-        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
-        self.num_obs = self.single_obs_dim * self.history_len
+        height_cfg = self.env_cfg.get("height_commands", {})
+        self.enable_height_cmd = bool(height_cfg.get("enabled", False))
+        gait_cfg = self.env_cfg.get("gait", {})
+        self.nominal_base_height = float(gait_cfg.get("nominal_base_height", 0.78))
+        h_range = height_cfg.get("base_height", [0.55, 0.78])
+        self.height_range = (float(h_range[0]), float(h_range[1]))
+
+        self.single_obs_dim = 0
+        self.num_obs = 0
+        self.obs_history = np.zeros((1, 1), dtype=np.float32)
+        self._recompute_obs_dims()
 
         self.spawn_pos = np.asarray(self.robot_cfg.get("spawn_pos", [0.0, 0.0, 0.793]), dtype=np.float64)
         self.spawn_quat = np.asarray(self.robot_cfg.get("spawn_quat", [1.0, 0.0, 0.0, 0.0]), dtype=np.float64)
@@ -222,40 +243,65 @@ class G1Sim2SimController:
         self.dof_pos_scale = float(obs_scales.get("dof_pos", 1.0))
         self.dof_vel_scale = float(obs_scales.get("dof_vel", 0.05))
 
-        gait_cfg = self.env_cfg.get("gait", {})
         period = float(gait_cfg.get("period", 0.6))
         self.gait_freq = float(gait_cfg.get("frequency", 1.0 / max(1e-6, period)))
 
-        # MuJoCo モデルとの名前解決バッファ
-        self._qpos_adr = np.zeros(self.num_actions, dtype=np.int32)
-        self._dof_adr = np.zeros(self.num_actions, dtype=np.int32)
-        self._act_id = np.zeros(self.num_actions, dtype=np.int32)
-        self._dof_lower = np.full(self.num_actions, -math.pi, dtype=np.float64)
-        self._dof_upper = np.full(self.num_actions, math.pi, dtype=np.float64)
+        # MuJoCo モデルとの名前解決バッファ（物理関節数 num_dofs 基準）
+        self._qpos_adr = np.zeros(self.num_dofs, dtype=np.int32)
+        self._dof_adr = np.zeros(self.num_dofs, dtype=np.int32)
+        self._act_id = np.zeros(self.num_dofs, dtype=np.int32)
+        self._dof_lower = np.full(self.num_dofs, -math.pi, dtype=np.float64)
+        self._dof_upper = np.full(self.num_dofs, math.pi, dtype=np.float64)
         self._sensor_adr: dict[str, int] = {}
 
         # 状態バッファ
         self.last_actions = np.zeros(self.num_actions, dtype=np.float64)
         self.target_dof_pos = self.default_dof_pos.copy()
         self.gait_phase = 0.0
-        self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
 
-    def configure_for_policy_in_dim(self, in_dim: int) -> None:
-        """チェックポイント入力次元に応じて Actor の線形速度有無（13/16 基底）を自動整合する．"""
-        no_lv_dim = (13 + 3 * self.num_actions) * self.history_len
-        with_lv_dim = (16 + 3 * self.num_actions) * self.history_len
-        if in_dim == no_lv_dim:
-            self.include_actor_lin_vel = False
-        elif in_dim == with_lv_dim:
-            self.include_actor_lin_vel = True
-        else:
-            raise ValueError(
-                f"Checkpoint obs_dim ({in_dim}) does not match {self.num_actions}-DOF "
-                f"history_len={self.history_len} expected dims ({no_lv_dim} or {with_lv_dim})."
-            )
-        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
+    def _recompute_obs_dims(self) -> None:
+        """現在の制御対象・高さ指令・線形速度設定に応じて観測次元と履歴バッファを再構築する．"""
+        cmd_dim = 4 if self.enable_height_cmd else 3
+        lv_dim = 3 if self.include_actor_lin_vel else 0
+        self.single_obs_dim = cmd_dim + 6 + lv_dim + 3 * self.num_actions + 4
         self.num_obs = self.single_obs_dim * self.history_len
         self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
+
+    def configure_for_policy_dims(self, in_dim: int, out_dim: int | None = None) -> None:
+        """チェックポイント入出力次元に応じて制御対象（full/lower）・高さ指令有無・線形速度有無を自動整合する．"""
+        if out_dim is not None:
+            if out_dim == len(self.leg_indices):
+                self.control_scope = "lower_body"
+                self.action_indices = np.asarray(self.leg_indices, dtype=np.int32)
+            elif out_dim == self.num_dofs:
+                self.control_scope = "full_body"
+                self.action_indices = np.arange(self.num_dofs, dtype=np.int32)
+            else:
+                raise ValueError(
+                    f"Checkpoint action_dim ({out_dim}) does not match full_body ({self.num_dofs}) "
+                    f"or lower_body ({len(self.leg_indices)})."
+                )
+            self.num_actions = int(len(self.action_indices))
+            self.last_actions = np.zeros(self.num_actions, dtype=np.float64)
+
+        dim_candidates = {
+            (13 + 3 * self.num_actions) * self.history_len: (False, False),
+            (14 + 3 * self.num_actions) * self.history_len: (True, False),
+            (16 + 3 * self.num_actions) * self.history_len: (False, True),
+            (17 + 3 * self.num_actions) * self.history_len: (True, True),
+        }
+        if in_dim not in dim_candidates:
+            expected = sorted(dim_candidates.keys())
+            raise ValueError(
+                f"Checkpoint obs_dim ({in_dim}) does not match {self.num_actions}-action "
+                f"history_len={self.history_len} expected dims ({expected})."
+            )
+        self.enable_height_cmd, self.include_actor_lin_vel = dim_candidates[in_dim]
+        self._recompute_obs_dims()
+
+    def configure_for_policy_in_dim(self, in_dim: int) -> None:
+        """チェックポイント入力次元に応じて Actor の観測構成を自動整合する（後方互換ラッパ）．"""
+        self.configure_for_policy_dims(in_dim, None)
 
     def bind_mujoco_model(self, mj_model: mujoco.MjModel) -> None:
         """設定 YAML に定義された実関節およびセンサを MuJoCo モデル上の ID へ名前解決する．"""
@@ -289,6 +335,7 @@ class G1Sim2SimController:
         mj_model: mujoco.MjModel,
         mj_data: mujoco.MjData,
         command: np.ndarray,
+        target_height: float | None = None,
     ) -> None:
         """G1 を初期スポーン位置・立位関節角に配置し，観測履歴バッファを同期する．"""
         mj_data.qpos[:] = 0.0
@@ -302,7 +349,7 @@ class G1Sim2SimController:
         self.last_actions.fill(0.0)
         self.target_dof_pos[:] = self.default_dof_pos
         self.gait_phase = 0.0
-        single_obs = self.compute_single_obs(mj_data, command)
+        single_obs = self.compute_single_obs(mj_data, command, target_height=target_height)
         for h in range(self.history_len):
             self.obs_history[h, :] = single_obs
 
@@ -336,13 +383,20 @@ class G1Sim2SimController:
         local_lin_vel = quat_rotate_inverse_np(base_quat, world_lin_vel)
         return base_pos, base_quat, local_lin_vel, local_ang_vel
 
-    def compute_single_obs(self, mj_data: mujoco.MjData, command: np.ndarray) -> np.ndarray:
-        """現在の 1 フレーム分 Actor 観測ベクトル（(13|16) + 3 * num_actions 次元）を計算する．"""
+    def compute_single_obs(
+        self,
+        mj_data: mujoco.MjData,
+        command: np.ndarray,
+        target_height: float | None = None,
+    ) -> np.ndarray:
+        """現在の 1 フレーム分 Actor 観測ベクトルを計算する．"""
         _, base_quat, local_lin_vel, local_ang_vel = self.read_base_state(mj_data)
         projected_gravity = get_gravity_orientation_np(base_quat)
 
-        dof_pos = np.asarray(mj_data.qpos[self._qpos_adr], dtype=np.float64)
-        dof_vel = np.asarray(mj_data.qvel[self._dof_adr], dtype=np.float64)
+        act_idx = self.action_indices
+        dof_pos = np.asarray(mj_data.qpos[self._qpos_adr], dtype=np.float64)[act_idx]
+        dof_vel = np.asarray(mj_data.qvel[self._dof_adr], dtype=np.float64)[act_idx]
+        default_act = self.default_dof_pos[act_idx]
 
         cmd = np.asarray(command, dtype=np.float64).reshape(3)
         is_standing = float(np.linalg.norm(cmd)) < 1e-3
@@ -355,16 +409,21 @@ class G1Sim2SimController:
             cos_r = math.cos(self.gait_phase + math.pi)
             clock = np.array([sin_l, cos_l, sin_r, cos_r], dtype=np.float64)
 
-        parts = [
-            cmd * self.cmd_scale,
-            projected_gravity,
-            local_ang_vel * self.ang_vel_scale,
-        ]
+        parts = [cmd * self.cmd_scale]
+        if self.enable_height_cmd:
+            h_val = self.nominal_base_height if target_height is None else float(target_height)
+            parts.append(np.array([h_val - self.nominal_base_height], dtype=np.float64))
+        parts.extend(
+            [
+                projected_gravity,
+                local_ang_vel * self.ang_vel_scale,
+            ]
+        )
         if self.include_actor_lin_vel:
             parts.append(local_lin_vel * self.lin_vel_scale)
         parts.extend(
             [
-                (dof_pos - self.default_dof_pos) * self.dof_pos_scale,
+                (dof_pos - default_act) * self.dof_pos_scale,
                 dof_vel * self.dof_vel_scale,
                 self.last_actions,
                 clock,
@@ -379,15 +438,19 @@ class G1Sim2SimController:
         device: torch.device,
         command: np.ndarray,
         control_dt: float,
+        target_height: float | None = None,
     ) -> np.ndarray:
         """現在の観測履歴からポリシー推論を行い目標関節角と歩行位相を更新する．"""
+        del target_height
         obs_flat = torch.from_numpy(self.obs_history.reshape(1, -1)).to(device=device, dtype=torch.float32)
         with torch.no_grad():
             raw_action = policy(obs_flat).squeeze(0).detach().cpu().numpy().astype(np.float64)
 
         clipped_action = np.clip(raw_action, -10.0, 10.0)
         self.last_actions = clipped_action
-        target = self.default_dof_pos + self.action_scales * clipped_action
+        target = self.default_dof_pos.copy()
+        act_idx = self.action_indices
+        target[act_idx] = self.default_dof_pos[act_idx] + self.action_scales[act_idx] * clipped_action
         self.target_dof_pos = np.clip(target, self._dof_lower, self._dof_upper)
 
         cmd_norm = float(np.linalg.norm(np.asarray(command, dtype=np.float64).reshape(3)))
@@ -397,9 +460,14 @@ class G1Sim2SimController:
             self.gait_phase = 0.0
         return self.target_dof_pos
 
-    def push_next_observation(self, mj_data: mujoco.MjData, command: np.ndarray) -> None:
+    def push_next_observation(
+        self,
+        mj_data: mujoco.MjData,
+        command: np.ndarray,
+        target_height: float | None = None,
+    ) -> None:
         """次ステップ用の単フレーム観測を履歴バッファ末尾へプッシュする．"""
-        single_obs = self.compute_single_obs(mj_data, command)
+        single_obs = self.compute_single_obs(mj_data, command, target_height=target_height)
         self.obs_history = np.roll(self.obs_history, shift=-1, axis=0)
         self.obs_history[-1, :] = single_obs
 
@@ -497,6 +565,12 @@ class TeleopCommandState:
     max_lat_speed: float = 0.40
     max_yaw_speed: float = 0.80
     adjust_rate: float = 0.50  # [unit / s]
+    height_min: float = 0.55
+    height_max: float = 0.78
+    nominal_height: float = 0.78
+    height_rate: float = 0.15  # [m / s]
+    target_height_goal: float | None = None
+    target_height: float | None = None
     policy_active: bool = False
     emergency_stop: bool = False
 
@@ -513,6 +587,12 @@ class TeleopCommandState:
         self.bwd_speed = min(self.max_bwd_speed, max(self.min_bwd_speed, self.bwd_speed))
         self.lat_speed = min(self.max_lat_speed, max(self.min_lat_speed, self.lat_speed))
         self.yaw_speed = min(self.max_yaw_speed, max(self.min_yaw_speed, self.yaw_speed))
+        if self.target_height_goal is None:
+            self.target_height_goal = self.nominal_height
+        self.target_height_goal = min(self.height_max, max(self.height_min, float(self.target_height_goal)))
+        if self.target_height is None:
+            self.target_height = self.target_height_goal
+        self.target_height = min(self.height_max, max(self.height_min, float(self.target_height)))
 
     @classmethod
     def from_env_cfg(
@@ -521,8 +601,10 @@ class TeleopCommandState:
         *,
         policy_active: bool = False,
         emergency_stop: bool = False,
+        initial_height: float | None = None,
+        height_rate: float = 0.15,
     ) -> TeleopCommandState:
-        """``--env_cfg`` で読み込んだ環境設定辞書の ``commands`` から速度上下限を構築する．"""
+        """``--env_cfg`` で読み込んだ環境設定辞書の ``commands`` および ``height_commands`` から上下限を構築する．"""
         cmd_cfg = env_cfg.get("commands", {})
         lin_x = cmd_cfg.get("lin_vel_x", [-0.6, 1.0])
         lin_y = cmd_cfg.get("lin_vel_y", [-0.4, 0.4])
@@ -537,6 +619,13 @@ class TeleopCommandState:
         db_y = float(cmd_cfg.get("deadband_lin_vel_y", 0.08))
         db_w = float(cmd_cfg.get("deadband_ang_vel_yaw", 0.08))
 
+        gait_cfg = env_cfg.get("gait", {})
+        nom_h = float(gait_cfg.get("nominal_base_height", 0.78))
+        height_cfg = env_cfg.get("height_commands", {})
+        h_range = height_cfg.get("base_height", [0.55, 0.78])
+        h_min, h_max = float(h_range[0]), float(h_range[1])
+        init_h = nom_h if initial_height is None else min(h_max, max(h_min, float(initial_height)))
+
         return cls(
             min_fwd_speed=min(max_fwd, max(0.0, db_x)),
             min_bwd_speed=min(max_bwd, max(0.0, db_x)),
@@ -546,6 +635,12 @@ class TeleopCommandState:
             max_bwd_speed=max_bwd,
             max_lat_speed=max_lat,
             max_yaw_speed=max_yaw,
+            height_min=h_min,
+            height_max=h_max,
+            nominal_height=nom_h,
+            height_rate=float(height_rate),
+            target_height_goal=init_h,
+            target_height=init_h,
             policy_active=policy_active,
             emergency_stop=emergency_stop,
         )
@@ -560,8 +655,12 @@ class TeleopCommandState:
         self.emergency_stop = True
         self.policy_active = False
 
+    def reset_height(self) -> None:
+        """目標高さゴールのみを立位基準高さへ戻し，次ステップ以降の補間で滑らかに復帰させる．"""
+        self.target_height_goal = min(self.height_max, max(self.height_min, self.nominal_height))
+
     def update(self, pressed_keys: set[str], dt: float) -> np.ndarray:
-        """現在押し続けられているキー集合から速度設定更新と目標コマンド [vx, vy, wz] を返す．"""
+        """現在押し続けられているキー集合から速度・高さ設定更新と目標コマンド [vx, vy, wz] を返す．"""
         keys = {k.lower() for k in pressed_keys}
         speed_delta = 0.0
         if "r" in keys and "f" not in keys:
@@ -582,6 +681,20 @@ class TeleopCommandState:
                 self.lat_speed = min(self.max_lat_speed, max(min_lat, self.lat_speed + speed_delta))
             if "q" in keys or "e" in keys:
                 self.yaw_speed = min(self.max_yaw_speed, max(min_yaw, self.yaw_speed + speed_delta))
+
+        assert self.target_height_goal is not None
+        assert self.target_height is not None
+        if "u" in keys and "j" not in keys:
+            self.target_height_goal = min(self.height_max, self.target_height_goal + self.height_rate * dt)
+        elif "j" in keys and "u" not in keys:
+            self.target_height_goal = max(self.height_min, self.target_height_goal - self.height_rate * dt)
+
+        max_h_step = max(0.0, self.height_rate * dt)
+        h_diff = self.target_height_goal - self.target_height
+        if abs(h_diff) <= max_h_step:
+            self.target_height = self.target_height_goal
+        else:
+            self.target_height += max_h_step if h_diff > 0.0 else -max_h_step
 
         vx = (self.fwd_speed if "w" in keys else 0.0) - (self.bwd_speed if "s" in keys else 0.0)
         vy = (self.lat_speed if "a" in keys else 0.0) - (self.lat_speed if "d" in keys else 0.0)

@@ -32,6 +32,7 @@ from gym_modules.sim2sim_policy import (
 )
 
 VALID_G1_MODELS = ("g1_23dof", "g1_29dof")
+VALID_TASKS = ("walk", "walk_crouch")
 
 
 def _resolve_path(project_root: Path, raw_path: str) -> Path:
@@ -83,6 +84,7 @@ def _print_summary(
     fall_count: int,
     teleop_aborted: bool = False,
     sim_time: float | None = None,
+    target_height_hist: list[float] | None = None,
 ) -> None:
     if steps <= 0:
         print(
@@ -119,7 +121,11 @@ def _print_summary(
     print(f"  6. Angular Vel Tracking Rate    [%]   : {track_ang_pct:.2f}%")
     print(f"  7. Mean Pelvis RPY [r, p, y]   [deg]  : [{mean_rpy[0]:+7.3f}, {mean_rpy[1]:+7.3f}, {mean_rpy[2]:+7.3f}]")
     print(f"  8. Pelvis Height [mean, min]    [m]   : [{mean_h:.4f}, {min_h:.4f}]")
-    print(f"  9. Falls (z < 0.50m or tilt)          : {fall_count}")
+    if target_height_hist:
+        tgt_h_arr = np.asarray(target_height_hist, dtype=np.float64)
+        rmse_h = float(np.sqrt(np.mean((height_arr - tgt_h_arr) ** 2)))
+        print(f"     Target Height [mean] (RMSE)  [m]   : {float(tgt_h_arr.mean()):.4f} (RMSE={rmse_h:.4f})")
+    print(f"  9. Falls (low_h or tilt)              : {fall_count}")
     if teleop_aborted:
         print("  Note: Terminated via Teleop Emergency Stop (X).")
     print("=" * 72)
@@ -136,8 +142,10 @@ def _run_teleop_glfw(
     decimation: int,
     duration: float,
     record_path: Path | None,
+    initial_height: float | None = None,
+    height_rate: float = 0.15,
     headless_test: bool = False,
-) -> tuple[int, list[np.ndarray], list[np.ndarray], list[np.ndarray], list[float], int, bool]:
+) -> tuple[int, list[np.ndarray], list[np.ndarray], list[np.ndarray], list[float], list[float], int, bool]:
     """専用 GLFW ウィンドウ上で押し続け操縦（--teleop）とレンダリング・任意録画を実行する．"""
     glfw = mujoco.glfw.glfw
     if not glfw.init():
@@ -165,7 +173,13 @@ def _run_teleop_glfw(
     ctx = mujoco.MjrContext(mj_model, mujoco.mjtFontScale.mjFONTSCALE_150)
     cam = _init_pelvis_tracking_camera(mj_model, distance=2.6)
 
-    teleop = TeleopCommandState.from_env_cfg(controller.env_cfg, policy_active=False, emergency_stop=False)
+    teleop = TeleopCommandState.from_env_cfg(
+        controller.env_cfg,
+        policy_active=False,
+        emergency_stop=False,
+        initial_height=initial_height,
+        height_rate=height_rate,
+    )
     band = ElasticBand(enable=True)
     band_body_id = resolve_band_body_id(mj_model)
     mouse_state = {"left": False, "middle": False, "right": False, "x": 0.0, "y": 0.0}
@@ -179,6 +193,8 @@ def _run_teleop_glfw(
         "e": glfw.KEY_E,
         "r": glfw.KEY_R,
         "f": glfw.KEY_F,
+        "u": glfw.KEY_U,
+        "j": glfw.KEY_J,
     }
 
     def on_key(_win: Any, key: int, _scancode: int, action: int, _mods: int) -> None:
@@ -186,6 +202,8 @@ def _run_teleop_glfw(
             return
         if key == glfw.KEY_P:
             teleop.toggle_policy()
+        elif key == glfw.KEY_I:
+            teleop.reset_height()
         elif key == glfw.KEY_X:
             teleop.trigger_emergency_stop()
         elif key in (glfw.KEY_7, glfw.KEY_8, glfw.KEY_9, glfw.KEY_KP_7, glfw.KEY_KP_8, glfw.KEY_KP_9):
@@ -243,7 +261,9 @@ def _run_teleop_glfw(
     meas_hist: list[np.ndarray] = []
     rpy_deg_hist: list[np.ndarray] = []
     height_hist: list[float] = []
+    target_height_hist: list[float] = []
     fall_count = 0
+    min_safe_h = 0.38 if controller.enable_height_cmd else 0.50
     current_cmd = np.zeros(3, dtype=np.float64)
     start_wall = time.perf_counter()
 
@@ -259,15 +279,18 @@ def _run_teleop_glfw(
 
             held = {name for name, kcode in poll_keymap.items() if glfw.get_key(window, kcode) == glfw.PRESS}
             current_cmd = teleop.update(held, control_dt)
+            current_height = teleop.target_height
 
             if teleop.policy_active:
-                controller.push_next_observation(mj_data, current_cmd)
-                controller.infer_action(policy, device, current_cmd, control_dt)
+                controller.push_next_observation(mj_data, current_cmd, target_height=current_height)
+                controller.infer_action(policy, device, current_cmd, control_dt, target_height=current_height)
             else:
                 controller.target_dof_pos[:] = controller.default_dof_pos
                 controller.last_actions.fill(0.0)
                 controller.gait_phase = 0.0
-                controller.push_next_observation(mj_data, np.zeros(3, dtype=np.float64))
+                controller.push_next_observation(
+                    mj_data, np.zeros(3, dtype=np.float64), target_height=current_height
+                )
 
             # ポリシー未起動・一時停止中も吊り下げバネ＋PD姿勢保持で物理時間を常時進行
             for _ in range(decimation):
@@ -282,7 +305,9 @@ def _run_teleop_glfw(
                 meas_hist.append(np.array([local_lin_vel[0], local_lin_vel[1], local_ang_vel[2]], dtype=np.float64))
                 rpy_deg_hist.append(rpy_deg)
                 height_hist.append(float(base_pos[2]))
-                if float(base_pos[2]) < 0.50 or abs(float(rpy_deg[0])) > 40.0 or abs(float(rpy_deg[1])) > 40.0:
+                if current_height is not None:
+                    target_height_hist.append(float(current_height))
+                if float(base_pos[2]) < min_safe_h or abs(float(rpy_deg[0])) > 40.0 or abs(float(rpy_deg[1])) > 40.0:
                     fall_count += 1
                 policy_steps += 1
 
@@ -294,13 +319,15 @@ def _run_teleop_glfw(
 
             status_str = "RUNNING" if teleop.policy_active else "PAUSED (Press P to Start)"
             hang_str = f"ON (len={band.length:.2f} m)" if band.enable else "OFF"
+            tgt_h_val = float(current_height if current_height is not None else controller.nominal_base_height)
             left_col = (
                 "Model / Policy\n"
                 "Hang (9) / SimTime\n"
                 "Command [vx, vy, wz]\n"
                 "Speed [fwd/bwd/lat/yaw]\n"
                 "Meas [vx, vy, wz]\n"
-                "Height"
+                "Target / Meas Height\n"
+                "Crouch Keys"
             )
             right_col = (
                 f"{robot_model} | {status_str}\n"
@@ -308,7 +335,8 @@ def _run_teleop_glfw(
                 f"[{current_cmd[0]:+.2f}, {current_cmd[1]:+.2f}, {current_cmd[2]:+.2f}]\n"
                 f"[{teleop.fwd_speed:.2f} / {teleop.bwd_speed:.2f} / {teleop.lat_speed:.2f} / {teleop.yaw_speed:.2f}]\n"
                 f"[{local_lin_vel[0]:+.2f}, {local_lin_vel[1]:+.2f}, {local_ang_vel[2]:+.2f}]\n"
-                f"{float(base_pos[2]):.3f} m"
+                f"{tgt_h_val:.3f} m / {float(base_pos[2]):.3f} m\n"
+                "U: Up | J: Down | I: Init Pose"
             )
             mujoco.mjr_overlay(
                 mujoco.mjtFont.mjFONT_NORMAL,
@@ -337,12 +365,27 @@ def _run_teleop_glfw(
         glfw.destroy_window(window)
         glfw.terminate()
 
-    return policy_steps, cmd_hist, meas_hist, rpy_deg_hist, height_hist, fall_count, teleop.emergency_stop
+    return (
+        policy_steps,
+        cmd_hist,
+        meas_hist,
+        rpy_deg_hist,
+        height_hist,
+        target_height_hist,
+        fall_count,
+        teleop.emergency_stop,
+    )
 
 
 def main() -> int:
     """単一プロセス MuJoCo 上で学習済み Unitree G1 ポリシーを推論・評価・テレオペ操縦する．"""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--task",
+        choices=VALID_TASKS,
+        default="walk",
+        help="タスク種別（walk または walk_crouch，既定: walk）",
+    )
     parser.add_argument(
         "--robot_model",
         choices=VALID_G1_MODELS,
@@ -354,7 +397,7 @@ def main() -> int:
         "--checkpoint",
         type=str,
         default=None,
-        help="モデルチェックポイントパス（既定: logs/checkpoints/model_latest_<robot_model>.pt）",
+        help="モデルチェックポイントパス（既定: logs/checkpoints/model_latest_<robot_model>[_walk_crouch].pt）",
     )
     parser.add_argument(
         "--scene",
@@ -368,9 +411,11 @@ def main() -> int:
         default=None,
         help="ロボット設定 YAML パス（既定: config/robot/unitree_<robot_model>.yaml）",
     )
-    parser.add_argument("--env_cfg", type=str, default="config/env/g1_walk.yaml", help="環境設定 YAML パス")
-    parser.add_argument("--train_cfg", type=str, default="config/train/g1_ppo.yaml", help="学習設定 YAML パス")
+    parser.add_argument("--env_cfg", type=str, default=None, help="環境設定 YAML パス")
+    parser.add_argument("--train_cfg", type=str, default=None, help="学習設定 YAML パス")
     parser.add_argument("--command", nargs=3, type=float, default=[0.6, 0.0, 0.0], help="固定速度コマンド [vx, vy, wz]（既定: 0.6 0.0 0.0）")
+    parser.add_argument("--height", type=float, default=None, help="目標ベース高さ [m]（walk_crouch 用．省略時は nominal_base_height）")
+    parser.add_argument("--height_rate", type=float, default=0.15, help="テレオペ時の目標高さ変化速度 [m/s]（既定: 0.15）")
     parser.add_argument("--duration", type=float, default=None, help="実行時間 [s]（非 teleop 既定 10.0，teleop 既定 0.0=無制限）")
     parser.add_argument("--sim_dt", type=float, default=0.002, help="MuJoCo 物理刻み幅 [s]（既定: 0.002）")
     parser.add_argument("-v", "--viewer", action="store_true", help="MuJoCo ビューアを表示する")
@@ -386,11 +431,23 @@ def main() -> int:
         else "third_party/unitree_mujoco/unitree_robots/g1/scene_23dof.xml"
     )
     project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
-    ckpt_path = _resolve_path(project_root, args.checkpoint or f"logs/checkpoints/model_latest_{args.robot_model}.pt")
+    if args.checkpoint:
+        ckpt_path = _resolve_path(project_root, args.checkpoint)
+    elif args.task == "walk_crouch":
+        model_ckpt = _resolve_path(project_root, f"logs/checkpoints/model_latest_{args.robot_model}_walk_crouch.pt")
+        fallback_ckpt = _resolve_path(project_root, "logs/checkpoints/model_latest_walk_crouch.pt")
+        ckpt_path = model_ckpt if model_ckpt.exists() else fallback_ckpt
+    else:
+        model_ckpt = _resolve_path(project_root, f"logs/checkpoints/model_latest_{args.robot_model}.pt")
+        fallback_ckpt = _resolve_path(project_root, "logs/checkpoints/model_latest.pt")
+        ckpt_path = model_ckpt if model_ckpt.exists() else fallback_ckpt
+
+    default_env = "config/env/g1_walk_crouch.yaml" if args.task == "walk_crouch" else "config/env/g1_walk.yaml"
+    default_train = "config/train/g1_ppo_walk_crouch.yaml" if args.task == "walk_crouch" else "config/train/g1_ppo.yaml"
     scene_path = _resolve_path(project_root, args.scene or default_scene)
     robot_cfg_path = _resolve_path(project_root, args.robot_cfg or f"config/robot/unitree_{args.robot_model}.yaml")
-    env_cfg_path = _resolve_path(project_root, args.env_cfg)
-    train_cfg_path = _resolve_path(project_root, args.train_cfg)
+    env_cfg_path = _resolve_path(project_root, args.env_cfg or default_env)
+    train_cfg_path = _resolve_path(project_root, args.train_cfg or default_train)
     record_path = _resolve_path(project_root, args.record) if args.record else None
 
     for req_path, label in (
@@ -411,7 +468,7 @@ def main() -> int:
     policy, obs_dim, act_dim = load_actor_policy(ckpt_path, train_cfg=train_cfg, device=device)
 
     controller = G1Sim2SimController(robot_cfg_path=robot_cfg_path, env_cfg_path=env_cfg_path)
-    controller.configure_for_policy_in_dim(obs_dim)
+    controller.configure_for_policy_dims(obs_dim, act_dim)
     if obs_dim != controller.num_obs or act_dim != controller.num_actions:
         raise ValueError(
             f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch G1Sim2SimController ({controller.num_obs} -> {controller.num_actions})."
@@ -429,10 +486,11 @@ def main() -> int:
     duration = float(args.duration) if args.duration is not None else (0.0 if args.teleop else 10.0)
     fixed_cmd = np.asarray(args.command, dtype=np.float64)
     init_cmd = np.zeros(3, dtype=np.float64) if args.teleop else fixed_cmd
-    controller.reset_state(mj_model, mj_data, init_cmd)
+    target_height = controller.nominal_base_height if args.height is None else float(args.height)
+    controller.reset_state(mj_model, mj_data, init_cmd, target_height=target_height)
 
     if args.teleop:
-        steps, cmd_h, meas_h, rpy_h, h_h, falls, aborted = _run_teleop_glfw(
+        steps, cmd_h, meas_h, rpy_h, h_h, tgt_h_h, falls, aborted = _run_teleop_glfw(
             robot_model=args.robot_model,
             mj_model=mj_model,
             mj_data=mj_data,
@@ -443,6 +501,8 @@ def main() -> int:
             decimation=decimation,
             duration=duration,
             record_path=record_path,
+            initial_height=target_height,
+            height_rate=float(args.height_rate),
             headless_test=bool(args._teleop_headless),
         )
         if record_path is not None and record_path.exists():
@@ -458,6 +518,7 @@ def main() -> int:
             falls,
             teleop_aborted=aborted,
             sim_time=float(mj_data.time),
+            target_height_hist=tgt_h_h if controller.enable_height_cmd else None,
         )
         return 0
 
@@ -490,7 +551,9 @@ def main() -> int:
     meas_hist: list[np.ndarray] = []
     rpy_deg_hist: list[np.ndarray] = []
     height_hist: list[float] = []
+    target_height_hist: list[float] = []
     fall_count = 0
+    min_safe_h = 0.38 if controller.enable_height_cmd else 0.50
 
     try:
         for _step_idx in range(max_steps):
@@ -498,12 +561,12 @@ def main() -> int:
                 break
 
             step_start = time.perf_counter()
-            controller.infer_action(policy, device, fixed_cmd, control_dt)
+            controller.infer_action(policy, device, fixed_cmd, control_dt, target_height=target_height)
             for _ in range(decimation):
                 controller.apply_pd_control(mj_data)
                 mujoco.mj_step(mj_model, mj_data)
 
-            controller.push_next_observation(mj_data, fixed_cmd)
+            controller.push_next_observation(mj_data, fixed_cmd, target_height=target_height)
             base_pos, base_quat, local_lin_vel, local_ang_vel = controller.read_base_state(mj_data)
             rpy_deg = quat_to_rpy_np(base_quat) * (180.0 / math.pi)
 
@@ -511,7 +574,9 @@ def main() -> int:
             meas_hist.append(np.array([local_lin_vel[0], local_lin_vel[1], local_ang_vel[2]], dtype=np.float64))
             rpy_deg_hist.append(rpy_deg)
             height_hist.append(float(base_pos[2]))
-            if float(base_pos[2]) < 0.50 or abs(float(rpy_deg[0])) > 40.0 or abs(float(rpy_deg[1])) > 40.0:
+            if controller.enable_height_cmd:
+                target_height_hist.append(target_height)
+            if float(base_pos[2]) < min_safe_h or abs(float(rpy_deg[0])) > 40.0 or abs(float(rpy_deg[1])) > 40.0:
                 fall_count += 1
 
             if viewer is not None:
@@ -535,7 +600,17 @@ def main() -> int:
 
     if record_path is not None and record_path.exists():
         print(f"Recorded video saved to: {record_path} ({record_path.stat().st_size / 1024.0:.1f} KB)")
-    _print_summary(args.robot_model, len(cmd_hist), control_dt, cmd_hist, meas_hist, rpy_deg_hist, height_hist, fall_count)
+    _print_summary(
+        args.robot_model,
+        len(cmd_hist),
+        control_dt,
+        cmd_hist,
+        meas_hist,
+        rpy_deg_hist,
+        height_hist,
+        fall_count,
+        target_height_hist=target_height_hist if controller.enable_height_cmd else None,
+    )
     return 0
 
 

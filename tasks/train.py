@@ -21,6 +21,7 @@ from rsl_rl.runners import OnPolicyRunner
 from gym_modules.robot import UnitreeG1
 
 VALID_ROBOT_MODELS = ("g1_23dof", "g1_29dof")
+VALID_TASKS = ("walk", "walk_crouch")
 LIVE_VIEWER_NUM_ENVS = 1
 _CKPT_PATTERN = re.compile(r"^model_(\d+|final)\.pt$")
 
@@ -219,6 +220,12 @@ def main() -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--task",
+        choices=VALID_TASKS,
+        default="walk",
+        help="学習タスク種別（walk または walk_crouch，既定値は walk）",
+    )
+    parser.add_argument(
         "--robot_model",
         choices=VALID_ROBOT_MODELS,
         default="g1_23dof",
@@ -248,9 +255,12 @@ def main() -> int:
 
     project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
     robot_cfg_value = resolve_robot_cfg_path(project_root, args.robot_model, args.robot_cfg)
+    default_env_name = "g1_walk_crouch.yaml" if args.task == "walk_crouch" else "g1_walk.yaml"
+    default_train_name = "g1_ppo_walk_crouch.yaml" if args.task == "walk_crouch" else "g1_ppo.yaml"
+    env_cfg_value = args.env_cfg or str(project_root / "config" / "env" / default_env_name)
 
     # 学習設定 YAML の読み込み
-    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / "g1_ppo.yaml"
+    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / default_train_name
     with train_cfg_path.open(encoding="utf-8") as stream:
         train_cfg: dict[str, Any] = yaml.safe_load(stream)
 
@@ -264,7 +274,7 @@ def main() -> int:
             watch_dir=Path(args._live_viewer_watch_dir),
             train_cfg=train_cfg,
             robot_cfg=robot_cfg_value,
-            env_cfg=args.env_cfg,
+            env_cfg=env_cfg_value,
             terrain_cfg=args.terrain,
             device=np_device,
             robot_model=args.robot_model,
@@ -277,7 +287,11 @@ def main() -> int:
     # ログ出力ディレクトリの準備（既定 experiment_name の場合はモデル別に分離）
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%d_%H-%M-%S")
     raw_exp_name = str(train_cfg.get("experiment_name", "g1_walk"))
-    experiment_name = f"{args.robot_model}_walk" if raw_exp_name == "g1_walk" else raw_exp_name
+    if raw_exp_name in ("g1_walk", "g1_walk_crouch"):
+        suffix = "walk_crouch" if raw_exp_name == "g1_walk_crouch" else "walk"
+        experiment_name = f"{args.robot_model}_{suffix}"
+    else:
+        experiment_name = raw_exp_name
     train_cfg["experiment_name"] = experiment_name
     log_dir = project_root / "logs" / experiment_name / timestamp
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -288,7 +302,7 @@ def main() -> int:
     # 学習側は常にヘッドレス高速実行し，-v 指定時のみ 1 体ライブビューア・サブプロセスを起動
     robot = UnitreeG1(
         config=robot_cfg_value,
-        env_cfg=args.env_cfg,
+        env_cfg=env_cfg_value,
         terrain_cfg=args.terrain,
         num_envs=args.num_envs,
         device=np_device,
@@ -324,17 +338,19 @@ def main() -> int:
             "tasks.train",
             "--_live_viewer_watch_dir",
             str(log_dir),
+            "--task",
+            args.task,
             "--robot_model",
             args.robot_model,
             "--train_cfg",
             str(train_cfg_path),
             "--robot_cfg",
             robot_cfg_value,
+            "--env_cfg",
+            env_cfg_value,
             "--device",
             np_device,
         ]
-        if args.env_cfg:
-            viewer_cmd.extend(["--env_cfg", args.env_cfg])
         if args.terrain:
             viewer_cmd.extend(["--terrain", args.terrain])
         if resume_path is not None:
@@ -355,9 +371,14 @@ def main() -> int:
         final_model_path = log_dir / "model_final.pt"
         runner.save(str(final_model_path))
 
-        model_latest_path = checkpoint_dir / f"model_latest_{args.robot_model}.pt"
+        if args.task == "walk_crouch":
+            model_latest_path = checkpoint_dir / f"model_latest_{args.robot_model}_walk_crouch.pt"
+            alias_latest_path = checkpoint_dir / "model_latest_walk_crouch.pt"
+        else:
+            model_latest_path = checkpoint_dir / f"model_latest_{args.robot_model}.pt"
+            alias_latest_path = checkpoint_dir / "model_latest.pt"
         shutil.copyfile(final_model_path, model_latest_path)
-        shutil.copyfile(final_model_path, checkpoint_dir / "model_latest.pt")
+        shutil.copyfile(final_model_path, alias_latest_path)
     finally:
         if viewer_proc is not None and viewer_proc.poll() is None:
             viewer_proc.terminate()

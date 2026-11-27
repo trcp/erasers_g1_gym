@@ -62,6 +62,7 @@ LIN_VEL_CODE_SPORTMODE = 1
 LIN_VEL_CODE_ODOM = 2
 
 VALID_G1_MODELS = ("g1_23dof", "g1_29dof")
+VALID_TASKS = ("walk", "walk_crouch")
 G1_NUM_MOTORS = 29
 MODE_PR = 0  # Series Pitch/Roll joint coordinates
 
@@ -192,11 +193,44 @@ class WirelessRemoteParser:
 
     @staticmethod
     def to_velocity_command(remote: RemoteState, max_cmd: np.ndarray) -> np.ndarray:
-        """左右スティック入力をボディ基準速度コマンド [vx, vy, wz] へ変換する．"""
-        vx = float(remote.ly) * float(max_cmd[0])
-        vy = -float(remote.lx) * float(max_cmd[1])
-        wz = -float(remote.rx) * float(max_cmd[2])
+        """左右スティック入力をボディ基準速度コマンド [vx, vy, wz] へ変換する．
+
+        - 右スティック上下 (``ry``) -> 前進・後退 (``vx``)
+        - 右スティック左右 (``rx``) -> 左右移動 (``vy = -rx * max_vy``)
+        - 左スティック左右 (``lx``) -> 旋回 (``wz = -lx * max_wz``)
+        """
+        vx = float(remote.ry) * float(max_cmd[0])
+        vy = -float(remote.rx) * float(max_cmd[1])
+        wz = -float(remote.lx) * float(max_cmd[2])
         return np.array([vx, vy, wz], dtype=np.float64)
+
+    @staticmethod
+    def step_height_command(
+        remote: RemoteState,
+        height_goal: float,
+        height_cmd: float,
+        *,
+        up_pressed: bool,
+        nominal_height: float,
+        min_height: float,
+        max_height: float,
+        height_rate: float,
+        dt: float,
+    ) -> tuple[float, float]:
+        """左スティック上下 (``ly``) と ``Up`` ボタンから目標高さをレート制限付きで滑らかに更新する．"""
+        if up_pressed:
+            new_goal = float(nominal_height)
+        else:
+            new_goal = float(height_goal) + float(remote.ly) * float(height_rate) * float(dt)
+        new_goal = min(float(max_height), max(float(min_height), new_goal))
+
+        max_delta = max(0.0, float(height_rate) * float(dt))
+        diff = new_goal - float(height_cmd)
+        if abs(diff) <= max_delta:
+            new_cmd = new_goal
+        else:
+            new_cmd = float(height_cmd) + (max_delta if diff > 0.0 else -max_delta)
+        return new_goal, new_cmd
 
 
 def _resolve_path(project_root: Path, raw_path: str) -> Path:
@@ -238,6 +272,8 @@ class TelemetryRecorder:
         kd: np.ndarray,
         default_dof_pos: np.ndarray,
         include_actor_lin_vel: bool = False,
+        policy_action_indices: np.ndarray | None = None,
+        enable_height_cmd: bool = False,
     ) -> None:
         self.meta: dict[str, Any] = {
             "robot_model": np.array([robot_model]),
@@ -246,6 +282,11 @@ class TelemetryRecorder:
             "kd": np.asarray(kd, dtype=np.float64),
             "default_dof_pos": np.asarray(default_dof_pos, dtype=np.float64),
             "include_actor_lin_vel": np.array([bool(include_actor_lin_vel)], dtype=bool),
+            "enable_height_cmd": np.array([bool(enable_height_cmd)], dtype=bool),
+            "policy_action_indices": np.asarray(
+                policy_action_indices if policy_action_indices is not None else np.arange(len(joint_names)),
+                dtype=np.int32,
+            ),
         }
         self._cols: dict[str, list[Any]] = {
             "wall_time": [],
@@ -269,6 +310,7 @@ class TelemetryRecorder:
             "sport_vel_world": [],
             "odom_vel_world": [],
             "cmd_vel": [],
+            "cmd_height": [],
             "dof_pos": [],
             "dof_vel": [],
             "dof_tau_est": [],
@@ -342,6 +384,14 @@ def analyze_telemetry_log(log_path: Path) -> int:
         kd_arr = data["kd"]
         target_q = data["target_dof_pos"]
         raw_act = data["raw_actions"]
+        cmd_height = data["cmd_height"] if "cmd_height" in data.files else None
+        enable_height_cmd = bool(data["enable_height_cmd"][0]) if "enable_height_cmd" in data.files else False
+        act_indices = (
+            [int(x) for x in data["policy_action_indices"]]
+            if "policy_action_indices" in data.files
+            else list(range(raw_act.shape[1]))
+        )
+        act_col_map = {dof_idx: col_idx for col_idx, dof_idx in enumerate(act_indices)}
 
     n_samples = len(wall_time)
     if n_samples == 0:
@@ -410,6 +460,12 @@ def analyze_telemetry_log(log_path: Path) -> int:
             f"  POLICY Gyro RMS [x,y,z][rad/s]: [{float(np.sqrt(np.mean(imu_gyro[pol_mask, 0] ** 2))):.3f}, "
             f"{float(np.sqrt(np.mean(imu_gyro[pol_mask, 1] ** 2))):.3f}, {float(np.sqrt(np.mean(imu_gyro[pol_mask, 2] ** 2))):.3f}]"
         )
+        if enable_height_cmd and cmd_height is not None:
+            pol_h = cmd_height[pol_mask]
+            print(
+                f"  POLICY Height Cmd [min, max][m]: [{float(np.min(pol_h)):.3f}, {float(np.max(pol_h)):.3f}] "
+                f"(mean={float(np.mean(pol_h)):.3f})"
+            )
 
         print("-" * 76)
         print("  Per-Joint RUNNING_POLICY Summary (def -> mean_q, track_rmse, |act|>=9.9, drop, |tau|_max)")
@@ -421,12 +477,15 @@ def analyze_telemetry_log(log_path: Path) -> int:
             q_pol = dof_pos[pol_mask, idx]
             dq_pol = dof_vel[pol_mask, idx]
             tgt_pol = target_q[pol_mask, idx]
-            act_pol = raw_act[pol_mask, idx]
             tau_pol = dof_tau[pol_mask, idx]
             pred_pol = float(kp_arr[idx]) * (tgt_pol - q_pol) - float(kd_arr[idx]) * dq_pol
             drop_pct = float(np.mean((np.abs(pred_pol) > 10.0) & (np.abs(tau_pol) < 1.0)) * 100.0)
             rmse_q = float(np.sqrt(np.mean((tgt_pol - q_pol) ** 2)))
-            sat_pct = float(np.mean(np.abs(act_pol) >= 9.9) * 100.0)
+            if idx in act_col_map:
+                act_pol = raw_act[pol_mask, act_col_map[idx]]
+                sat_pct = float(np.mean(np.abs(act_pol) >= 9.9) * 100.0)
+            else:
+                sat_pct = 0.0
             tau_max = float(np.max(np.abs(tau_pol)))
             print(
                 f"    {jname:27s}: def={default_q[idx]:+.3f}, mean_q={float(np.mean(q_pol)):+.3f}, "
@@ -501,6 +560,8 @@ class G1RealDeployer:
         dry_run_lo: bool = False,
         dry_run_duration: float = 5.0,
         dry_run_cmd: tuple[float, float, float] = (0.4, 0.0, 0.0),
+        height_rate: float = 0.15,
+        dry_run_height: float | None = None,
         log_dir: Path | None = None,
         project_root: Path | None = None,
     ) -> None:
@@ -522,6 +583,8 @@ class G1RealDeployer:
         self.dry_run_lo = bool(dry_run_lo)
         self.dry_run_duration = float(dry_run_duration)
         self.dry_run_cmd = np.asarray(dry_run_cmd, dtype=np.float64)
+        self.height_rate = max(0.01, float(height_rate))
+        self.dry_run_height = None if dry_run_height is None else float(dry_run_height)
 
         with robot_cfg_path.open(encoding="utf-8") as stream:
             self.robot_cfg: dict[str, Any] = yaml.safe_load(stream)
@@ -533,14 +596,37 @@ class G1RealDeployer:
                 train_cfg = yaml.safe_load(stream) or {}
 
         self.joint_names: list[str] = list(self.robot_cfg["joint_names"])
-        self.num_actions = len(self.joint_names)
+        self.num_dofs = len(self.joint_names)
+        self.leg_indices: list[int] = [
+            idx for idx, name in enumerate(self.joint_names) if any(k in name for k in ("hip_", "knee", "ankle_"))
+        ]
+        self.control_scope = str(self.env_cfg.get("control_scope", "full_body")).strip().lower()
+        if self.control_scope not in ("full_body", "lower_body"):
+            raise ValueError(f"Unsupported control_scope '{self.control_scope}' in env config.")
+        self.policy_action_indices = np.asarray(
+            self.leg_indices if self.control_scope == "lower_body" else list(range(self.num_dofs)),
+            dtype=np.int32,
+        )
+        self.num_actions = int(len(self.policy_action_indices))
         self.dds_slots = np.array([G1_CANONICAL_JOINT_SLOTS[name] for name in self.joint_names], dtype=np.int32)
         self.inactive_slots = sorted(set(range(G1_NUM_MOTORS)) - set(self.dds_slots.tolist()))
 
         self.history_len = int(self.env_cfg.get("history_len", 5))
         obs_cfg = self.env_cfg.get("obs", {})
         self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
-        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
+        height_cfg = self.env_cfg.get("height_commands", {})
+        self.enable_height_cmd = bool(height_cfg.get("enabled", False))
+        gait_cfg = self.env_cfg.get("gait", {})
+        self.nominal_base_height = float(gait_cfg.get("nominal_base_height", 0.78))
+        h_range = height_cfg.get("base_height", [0.55, 0.78])
+        self.height_min = float(h_range[0])
+        self.height_max = float(h_range[1])
+        self.height_goal = self.nominal_base_height
+        self.height_cmd = self.nominal_base_height
+
+        cmd_dim = 4 if self.enable_height_cmd else 3
+        lv_dim = 3 if self.include_actor_lin_vel else 0
+        self.single_obs_dim = cmd_dim + 6 + lv_dim + 3 * self.num_actions + 4
         self.num_obs = self.single_obs_dim * self.history_len
 
         default_angles = self.robot_cfg.get("default_joint_angles", {})
@@ -604,26 +690,40 @@ class G1RealDeployer:
             except RuntimeError:
                 pass
         self.policy, obs_dim, act_dim = load_actor_policy(checkpoint_path, train_cfg=train_cfg, device=self.device)
-        no_lv_dim = (13 + 3 * self.num_actions) * self.history_len
-        with_lv_dim = (16 + 3 * self.num_actions) * self.history_len
-        if obs_dim == no_lv_dim:
-            self.include_actor_lin_vel = False
-        elif obs_dim == with_lv_dim:
-            self.include_actor_lin_vel = True
+        if act_dim == len(self.leg_indices):
+            self.control_scope = "lower_body"
+            self.policy_action_indices = np.asarray(self.leg_indices, dtype=np.int32)
+        elif act_dim == self.num_dofs:
+            self.control_scope = "full_body"
+            self.policy_action_indices = np.arange(self.num_dofs, dtype=np.int32)
+        else:
+            raise ValueError(
+                f"Checkpoint action dim ({act_dim}) mismatch {self.robot_model} "
+                f"(expected {self.num_dofs} for full_body or {len(self.leg_indices)} for lower_body)."
+            )
+        self.num_actions = int(act_dim)
+
+        dim_candidates = {
+            (13 + 3 * self.num_actions) * self.history_len: (False, False),
+            (14 + 3 * self.num_actions) * self.history_len: (True, False),
+            (16 + 3 * self.num_actions) * self.history_len: (False, True),
+            (17 + 3 * self.num_actions) * self.history_len: (True, True),
+        }
+        if obs_dim not in dim_candidates:
+            raise ValueError(
+                f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch {self.robot_model} "
+                f"({sorted(dim_candidates.keys())} -> {self.num_actions})."
+            )
+        self.enable_height_cmd, self.include_actor_lin_vel = dim_candidates[obs_dim]
+        if self.include_actor_lin_vel:
             print(
                 f"CAUTION: Legacy checkpoint expects actor lin_vel (obs_dim={obs_dim}); "
                 "real G1 may lack sportmode/odom and fall back to zero lin_vel.",
                 file=sys.stderr,
             )
-        else:
-            raise ValueError(
-                f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch {self.robot_model} ({no_lv_dim} or {with_lv_dim} -> {self.num_actions})."
-            )
-        if act_dim != self.num_actions:
-            raise ValueError(
-                f"Checkpoint action dim ({act_dim}) mismatch {self.robot_model} ({self.num_actions})."
-            )
-        self.single_obs_dim = (16 if self.include_actor_lin_vel else 13) + 3 * self.num_actions
+        cmd_dim = 4 if self.enable_height_cmd else 3
+        lv_dim = 3 if self.include_actor_lin_vel else 0
+        self.single_obs_dim = cmd_dim + 6 + lv_dim + 3 * self.num_actions + 4
         self.num_obs = self.single_obs_dim * self.history_len
 
         self.crc = CRC()
@@ -639,8 +739,8 @@ class G1RealDeployer:
         self.local_ang_vel = np.zeros(3, dtype=np.float64)
         self.imu_acc = np.zeros(3, dtype=np.float64)
         self.dof_pos = self.default_dof_pos.copy()
-        self.dof_vel = np.zeros(self.num_actions, dtype=np.float64)
-        self.dof_tau_est = np.zeros(self.num_actions, dtype=np.float64)
+        self.dof_vel = np.zeros(self.num_dofs, dtype=np.float64)
+        self.dof_tau_est = np.zeros(self.num_dofs, dtype=np.float64)
         self.remote_state = RemoteState()
 
         self.sport_vel_world = np.zeros(3, dtype=np.float64)
@@ -667,6 +767,8 @@ class G1RealDeployer:
                 self.kd,
                 self.default_dof_pos,
                 include_actor_lin_vel=self.include_actor_lin_vel,
+                policy_action_indices=self.policy_action_indices,
+                enable_height_cmd=self.enable_height_cmd,
             )
             if log_dir is not None
             else None
@@ -810,8 +912,9 @@ class G1RealDeployer:
         local_ang_vel: np.ndarray,
         dof_pos: np.ndarray,
         dof_vel: np.ndarray,
+        target_height: float | None = None,
     ) -> np.ndarray:
-        """実機センサ値から 1 フレーム Actor 観測ベクトル（(13|16) + 3 * num_actions 次元）を構築する．"""
+        """実機センサ値から 1 フレーム Actor 観測ベクトルを構築する．"""
         projected_gravity = get_gravity_orientation_np(base_quat)
         cmd = np.asarray(command, dtype=np.float64).reshape(3)
         if float(np.linalg.norm(cmd)) < 1e-3:
@@ -827,17 +930,23 @@ class G1RealDeployer:
                 dtype=np.float64,
             )
 
-        parts = [
-            cmd * self.cmd_scale,
-            projected_gravity,
-            local_ang_vel * self.ang_vel_scale,
-        ]
+        act_idx = self.policy_action_indices
+        parts = [cmd * self.cmd_scale]
+        if self.enable_height_cmd:
+            h_val = self.height_cmd if target_height is None else float(target_height)
+            parts.append(np.array([h_val - self.nominal_base_height], dtype=np.float64))
+        parts.extend(
+            [
+                projected_gravity,
+                local_ang_vel * self.ang_vel_scale,
+            ]
+        )
         if self.include_actor_lin_vel:
             parts.append(local_lin_vel * self.lin_vel_scale)
         parts.extend(
             [
-                (dof_pos - self.default_dof_pos) * self.dof_pos_scale,
-                dof_vel * self.dof_vel_scale,
+                (dof_pos[act_idx] - self.default_dof_pos[act_idx]) * self.dof_pos_scale,
+                dof_vel[act_idx] * self.dof_vel_scale,
                 self.last_actions,
                 clock,
             ]
@@ -926,7 +1035,8 @@ class G1RealDeployer:
         """実機安全ステートマシン（ZERO_TORQUE <-> DEFAULT_POS <-> RUNNING_POLICY -> DAMPING_STOP）を実行する．"""
         print(
             f"G1 Sim2Real Deploy [{self.robot_model}] Ready: interface={self.interface}, "
-            f"domain_id={self.domain_id}, device={self.device.type}, cpu_threads={torch.get_num_threads()}, "
+            f"domain_id={self.domain_id}, scope={self.control_scope} (act={self.num_actions}/{self.num_dofs}), "
+            f"height_cmd={self.enable_height_cmd}, device={self.device.type}, cpu_threads={torch.get_num_threads()}, "
             f"slots={len(self.dds_slots)}, inactive={self.inactive_slots}"
         )
         gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
@@ -996,6 +1106,7 @@ class G1RealDeployer:
                 start_pressed = self.remote_parser.rising_edge(remote, "start")
                 a_pressed = self.remote_parser.rising_edge(remote, "a")
                 b_pressed = self.remote_parser.rising_edge(remote, "b")
+                up_pressed = self.remote_parser.rising_edge(remote, "up")
 
                 if self.state != DeployState.DAMPING_STOP and self.remote_parser.is_emergency_stop(remote):
                     print("Emergency stop button pressed on wireless remote -> transitioning to DAMPING_STOP.")
@@ -1004,6 +1115,8 @@ class G1RealDeployer:
                 if self.state == DeployState.RUNNING_POLICY and b_pressed:
                     interp_start_q = dof_pos.copy()
                     interp_duration = min(1.0, self.init_duration)
+                    self.height_goal = self.nominal_base_height
+                    self.height_cmd = self.nominal_base_height
                     state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
                     print("[B] pressed -> stopping policy and transitioning to DEFAULT_POS (Locked Stand).")
 
@@ -1014,6 +1127,7 @@ class G1RealDeployer:
 
                 tick_state = self.state
                 cmd_vel_log = np.zeros(3, dtype=np.float64)
+                cmd_height_log = float(self.height_cmd)
                 target_q_log = dof_pos.copy()
                 raw_action_log = np.zeros(self.num_actions, dtype=np.float64)
                 infer_dt = 0.0
@@ -1025,6 +1139,8 @@ class G1RealDeployer:
                     if go_default:
                         interp_start_q = dof_pos.copy()
                         interp_duration = self.init_duration
+                        self.height_goal = self.nominal_base_height
+                        self.height_cmd = self.nominal_base_height
                         state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
                         print("Transition -> DEFAULT_POS (interpolating smoothly to Locked Stand pose).")
 
@@ -1038,7 +1154,13 @@ class G1RealDeployer:
                     self.last_actions.fill(0.0)
                     self.gait_phase = 0.0
                     obs0 = self.build_single_obs(
-                        np.zeros(3), base_quat, local_lin_vel, local_ang_vel, dof_pos, dof_vel
+                        np.zeros(3),
+                        base_quat,
+                        local_lin_vel,
+                        local_ang_vel,
+                        dof_pos,
+                        dof_vel,
+                        target_height=self.height_cmd,
                     )
                     for h in range(self.history_len):
                         self.obs_history[h, :] = obs0
@@ -1062,14 +1184,39 @@ class G1RealDeployer:
                         print("Transition -> RUNNING_POLICY (50 Hz neural policy active).")
 
                 elif tick_state == DeployState.RUNNING_POLICY:
-                    cmd_vel = (
-                        self.dry_run_cmd.copy()
-                        if self.dry_run_lo
-                        else self.remote_parser.to_velocity_command(remote, self.max_cmd)
-                    )
+                    if self.dry_run_lo:
+                        cmd_vel = self.dry_run_cmd.copy()
+                        if self.dry_run_height is not None:
+                            self.height_goal = min(self.height_max, max(self.height_min, self.dry_run_height))
+                            max_h_delta = self.height_rate * self.control_dt
+                            h_diff = self.height_goal - self.height_cmd
+                            if abs(h_diff) <= max_h_delta:
+                                self.height_cmd = self.height_goal
+                            else:
+                                self.height_cmd += max_h_delta if h_diff > 0.0 else -max_h_delta
+                    else:
+                        cmd_vel = self.remote_parser.to_velocity_command(remote, self.max_cmd)
+                        self.height_goal, self.height_cmd = self.remote_parser.step_height_command(
+                            remote,
+                            self.height_goal,
+                            self.height_cmd,
+                            up_pressed=up_pressed,
+                            nominal_height=self.nominal_base_height,
+                            min_height=self.height_min,
+                            max_height=self.height_max,
+                            height_rate=self.height_rate,
+                            dt=self.control_dt,
+                        )
                     cmd_vel_log = cmd_vel.copy()
+                    cmd_height_log = float(self.height_cmd)
                     single_obs = self.build_single_obs(
-                        cmd_vel, base_quat, local_lin_vel, local_ang_vel, dof_pos, dof_vel
+                        cmd_vel,
+                        base_quat,
+                        local_lin_vel,
+                        local_ang_vel,
+                        dof_pos,
+                        dof_vel,
+                        target_height=self.height_cmd,
                     )
                     self.obs_history = np.roll(self.obs_history, shift=-1, axis=0)
                     self.obs_history[-1, :] = single_obs
@@ -1085,11 +1232,12 @@ class G1RealDeployer:
                     raw_action_log = raw_action.copy()
                     clipped_action = np.clip(raw_action, -10.0, 10.0)
                     self.last_actions = clipped_action
-                    target_q = np.clip(
-                        self.default_dof_pos + self.action_scales * clipped_action,
-                        self.dof_lower,
-                        self.dof_upper,
+                    target_q = self.default_dof_pos.copy()
+                    act_idx = self.policy_action_indices
+                    target_q[act_idx] = (
+                        self.default_dof_pos[act_idx] + self.action_scales[act_idx] * clipped_action
                     )
+                    target_q = np.clip(target_q, self.dof_lower, self.dof_upper)
                     target_q_log = target_q.copy()
                     self.target_dof_pos = target_q
                     self._publish_cmd(self.pack_motor_cmd(target_q, self.kp, self.kd, active=True))
@@ -1112,7 +1260,7 @@ class G1RealDeployer:
                         print("Dry-run duration reached -> transitioning to DAMPING_STOP.")
 
                 elif tick_state == DeployState.DAMPING_STOP:
-                    zero_kp = np.zeros(self.num_actions, dtype=np.float64)
+                    zero_kp = np.zeros(self.num_dofs, dtype=np.float64)
                     self._publish_cmd(self.pack_motor_cmd(dof_pos, zero_kp, self.damping_kd, active=True))
                     if (tick_start - state_enter_mono) >= 0.4:
                         self._publish_cmd(self.pack_motor_cmd(None, None, None, active=False))
@@ -1141,6 +1289,7 @@ class G1RealDeployer:
                         sport_vel_world=sport_vel_world,
                         odom_vel_world=odom_vel_world,
                         cmd_vel=cmd_vel_log,
+                        cmd_height=cmd_height_log,
                         dof_pos=dof_pos,
                         dof_vel=dof_vel,
                         dof_tau_est=dof_tau_est,
@@ -1206,6 +1355,12 @@ class G1RealDeployer:
 def main() -> int:
     """Unitree G1 Sim2Real 実機制御エントリポイント．"""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--task",
+        choices=VALID_TASKS,
+        default="walk",
+        help="タスク種別（walk または walk_crouch，既定: walk）",
+    )
     parser.add_argument("--interface", type=str, default=None, help="DDS ネットワークインタフェース名（例: enp3s0, eth0, lo）")
     parser.add_argument("--domain_id", type=int, default=0, help="CycloneDDS ドメイン ID（実機既定: 0，MuJoCo 検証例: 1）")
     parser.add_argument(
@@ -1216,8 +1371,8 @@ def main() -> int:
     )
     parser.add_argument("-c", "--checkpoint", type=str, default=None, help="モデルチェックポイントパス")
     parser.add_argument("--robot_cfg", type=str, default=None, help="ロボット設定 YAML パス")
-    parser.add_argument("--env_cfg", type=str, default="config/env/g1_walk.yaml", help="環境設定 YAML パス")
-    parser.add_argument("--train_cfg", type=str, default="config/train/g1_ppo.yaml", help="学習設定 YAML パス")
+    parser.add_argument("--env_cfg", type=str, default=None, help="環境設定 YAML パス")
+    parser.add_argument("--train_cfg", type=str, default=None, help="学習設定 YAML パス")
     parser.add_argument("--control_dt", type=float, default=0.02, help="ポリシー制御周期 [s]（既定: 0.02 = 50 Hz）")
     parser.add_argument("--init_duration", type=float, default=3.0, help="DEFAULT_POS 補間時間 [s]（既定: 3.0）")
     parser.add_argument("--kp_scale", type=float, default=1.0, help="実機 Kp 全体スケーリング係数（既定: 1.0）")
@@ -1230,6 +1385,7 @@ def main() -> int:
         default=[0.6, 0.3, 0.6],
         help="スティック最大指令速度 [vx, vy, wz] 上限（既定: 0.6 0.3 0.6）",
     )
+    parser.add_argument("--height_rate", type=float, default=0.15, help="目標高さ変化レート [m/s]（既定: 0.15）")
     parser.add_argument("--max_tilt_deg", type=float, default=45.0, help="異常傾斜安全遮断角度 [deg]（既定: 45.0）")
     parser.add_argument(
         "--lin_vel_source",
@@ -1245,6 +1401,7 @@ def main() -> int:
     )
     parser.add_argument("--dry_run_duration", type=float, default=5.0, help="ドライラン時の終了継続時間 [s]（既定: 5.0）")
     parser.add_argument("--dry_run_cmd", nargs=3, type=float, default=[0.4, 0.0, 0.0], help="ドライラン時の固定速度コマンド")
+    parser.add_argument("--dry_run_height", type=float, default=None, help="ドライラン時の目標ベース高さ [m]")
     parser.add_argument("--log_dir", type=str, default=None, help="テレメトリ保存先ディレクトリ（省略時は logs/deploy/<timestamp>）")
     parser.add_argument("--no_log", action="store_true", help="テレメトリ記録を無効化する")
     parser.add_argument("--analyze_log", type=str, default=None, help="保存済み telemetry.npz を診断解析して終了する")
@@ -1264,10 +1421,20 @@ def main() -> int:
     if not args.interface:
         parser.error("--interface is required unless --analyze_log is specified.")
 
-    ckpt_path = _resolve_path(project_root, args.checkpoint or f"logs/checkpoints/model_latest_{args.robot_model}.pt")
+    if args.checkpoint:
+        ckpt_path = _resolve_path(project_root, args.checkpoint)
+    elif args.task == "walk_crouch":
+        model_ckpt = _resolve_path(project_root, f"logs/checkpoints/model_latest_{args.robot_model}_walk_crouch.pt")
+        fallback_ckpt = _resolve_path(project_root, "logs/checkpoints/model_latest_walk_crouch.pt")
+        ckpt_path = model_ckpt if model_ckpt.exists() else fallback_ckpt
+    else:
+        ckpt_path = _resolve_path(project_root, f"logs/checkpoints/model_latest_{args.robot_model}.pt")
+
+    default_env = "config/env/g1_walk_crouch.yaml" if args.task == "walk_crouch" else "config/env/g1_walk.yaml"
+    default_train = "config/train/g1_ppo_walk_crouch.yaml" if args.task == "walk_crouch" else "config/train/g1_ppo.yaml"
     robot_cfg_path = _resolve_path(project_root, args.robot_cfg or f"config/robot/unitree_{args.robot_model}.yaml")
-    env_cfg_path = _resolve_path(project_root, args.env_cfg)
-    train_cfg_path = _resolve_path(project_root, args.train_cfg)
+    env_cfg_path = _resolve_path(project_root, args.env_cfg or default_env)
+    train_cfg_path = _resolve_path(project_root, args.train_cfg or default_train)
 
     log_dir: Path | None = None
     if not args.no_log:
@@ -1307,6 +1474,8 @@ def main() -> int:
         dry_run_lo=args.dry_run_lo,
         dry_run_duration=args.dry_run_duration,
         dry_run_cmd=tuple(args.dry_run_cmd),
+        height_rate=args.height_rate,
+        dry_run_height=args.dry_run_height,
         log_dir=log_dir,
         project_root=project_root,
     )

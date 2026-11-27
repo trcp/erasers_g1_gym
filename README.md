@@ -45,8 +45,8 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
 
 ## 学習 <a id="training"></a>
 
-1. **`g1_walk` タスクの PPO 学習開始**<br>
-   既定では `config/env/g1_walk.yaml` と `config/train/g1_ppo.yaml`（XZ 左右対称データ拡張＋ミラー損失有効）を読み込み，`--robot_model` に応じたロボット YAML（`config/robot/unitree_g1_23dof.yaml` または `config/robot/unitree_g1_29dof.yaml`）を使用して学習します．
+1. **`g1_walk` および `walk_crouch` タスクの PPO 学習開始**<br>
+   既定の `walk` タスクでは `config/env/g1_walk.yaml` と `config/train/g1_ppo.yaml`（XZ 左右対称データ拡張＋ミラー損失有効）を読み込み，`--robot_model` に応じたロボット YAML（`config/robot/unitree_g1_23dof.yaml` または `config/robot/unitree_g1_29dof.yaml`）を使用して全身制御を学習します．`--task walk_crouch` を指定すると `config/env/g1_walk_crouch.yaml` と `config/train/g1_ppo_walk_crouch.yaml` を読み込み，下半身 12 関節制御＋目標ベース高さ指令（`0.55` ～ `0.78 m`）＋上肢ポーズランダム化によるしゃがみ歩行を学習します．
    ```bash
    pixi run python -m tasks.train --robot_model g1_23dof --max_iterations 3000
    ```
@@ -54,26 +54,34 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
    ```bash
    pixi run python -m tasks.train --robot_model g1_29dof --max_iterations 3000
    ```
+   しゃがみ歩行（`walk_crouch`）タスクを学習する場合:
+   ```bash
+   pixi run python -m tasks.train --task walk_crouch --robot_model g1_23dof --max_iterations 5000
+   ```
+   ```bash
+   pixi run python -m tasks.train --task walk_crouch --robot_model g1_29dof --max_iterations 5000
+   ```
    主なオプションは以下の通りです．
 
    |オプション|説明|既定値|
    |:---|:---|:---|
+   |`--task`|学習タスク種別（`walk` / `walk_crouch`）|`walk`|
    |`--robot_model`|Unitree G1 モデル種別（`g1_23dof` / `g1_29dof`）|`g1_23dof`|
    |`--num_envs`|並列環境数|コンフィグ値（`4096`）|
    |`--max_iterations`|最大学習イテレーション数|コンフィグ値（`50000`）|
    |`-v`，`--viewer`|リアルタイム推論ライブビューアを起動|無効|
    |`--terrain`|地形コンフィグのパス|なし|
-   |`--env_cfg`|環境コンフィグのパス|`config/env/g1_walk.yaml`|
-   |`--train_cfg`|学習コンフィグのパス|`config/train/g1_ppo.yaml`|
+   |`--env_cfg`|環境コンフィグのパス|タスクに応じたコンフィグ|
+   |`--train_cfg`|学習コンフィグのパス|タスクに応じたコンフィグ|
    |`--robot_cfg`|ロボットコンフィグのパス|`config/robot/unitree_<robot_model>.yaml`|
    |`--resume`|再開するチェックポイントのパス|なし|
    |`--seed`|乱数シード|`42`|
    |`--device`|実行デバイス|`cuda:0`|
 
 1. **保存先ディレクトリとチェックポイント**<br>
-   - `logs/<robot_model>_walk/<タイムスタンプ>/`: ログおよび `model_final.pt`
-   - `logs/checkpoints/model_latest_<robot_model>.pt`: モデル別最新チェックポイント
-   - `logs/checkpoints/model_latest.pt`: 直近完了モデルのエイリアス
+   - `logs/<robot_model>_<task>/<タイムスタンプ>/`: ログおよび `model_final.pt`
+   - `walk` 最新チェックポイント: `logs/checkpoints/model_latest_<robot_model>.pt` および `logs/checkpoints/model_latest.pt`
+   - `walk_crouch` 最新チェックポイント: `logs/checkpoints/model_latest_<robot_model>_walk_crouch.pt` および `logs/checkpoints/model_latest_walk_crouch.pt`
 
 1. **学習再開および TensorBoard 起動**<br>
    ```bash
@@ -86,19 +94,25 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
 ## 評価 <a id="evaluation"></a>
 
 1. **学習済みポリシーの評価実行**<br>
-   `--robot_model` に対応した最新モデル `logs/checkpoints/model_latest_<robot_model>.pt` を読み込み，500 ステップ推論して全 14 項目の生体力学定量評価を表示します．
+   `--task` と `--robot_model` に対応した最新モデルを読み込み，500 ステップ推論して生体力学定量評価（`walk_crouch` 時は目標ベース高さ追従 $`\text{RMSE}`$ も含む）を表示します．
    ```bash
    pixi run python -m tasks.eval --robot_model g1_23dof -r logs/eval_g1_23dof.mp4
+   ```
+   しゃがみ歩行ポリシーを高さ指定付きで評価する場合:
+   ```bash
+   pixi run python -m tasks.eval --task walk_crouch --robot_model g1_23dof --command 0.4 0.0 0.0 --height 0.60 -r logs/eval_walk_crouch.mp4
    ```
    主なオプションは以下の通りです．
 
    |オプション|説明|既定値|
    |:---|:---|:---|
+   |`--task`|評価タスク種別（`walk` / `walk_crouch`）|`walk`|
    |`--robot_model`|Unitree G1 モデル種別（`g1_23dof` / `g1_29dof`）|`g1_23dof`|
-   |`-c`，`--checkpoint`|評価するチェックポイントのパス|`logs/checkpoints/model_latest_<robot_model>.pt`|
+   |`-c`，`--checkpoint`|評価するチェックポイントのパス|タスク・モデル別最新モデル|
    |`-v`，`--viewer`|Genesis ビューアを表示|無効|
    |`-r`，`--record`|評価結果を録画する動画ファイルのパス|なし|
    |`--command`|固定速度コマンド `vx vy wz`|なし|
+   |`--height`|固定目標ベース高さコマンド [m]（`walk_crouch` 用）|なし|
    |`--push`|周期的な外乱プッシュを印加|無効|
    |`--push_vel`|プッシュの最大水平速度摂動 [m/s]|`0.35`|
    |`--push_interval`|プッシュの印加周期 [s]|`3.0`|
@@ -108,8 +122,8 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
    |`--no_vectors`|ビューア表示・録画時のベクトル矢印描画を無効化|無効|
    |`--device`|実行デバイス|`cuda:0`|
    |`--terrain`|地形コンフィグのパス|なし|
-   |`--env_cfg`|環境コンフィグのパス|`config/env/g1_walk.yaml`|
-   |`--train_cfg`|学習コンフィグのパス|`config/train/g1_ppo.yaml`|
+   |`--env_cfg`|環境コンフィグのパス|タスクに応じたコンフィグ|
+   |`--train_cfg`|学習コンフィグのパス|タスクに応じたコンフィグ|
    |`--robot_cfg`|ロボットコンフィグのパス|`config/robot/unitree_<robot_model>.yaml`|
 
 1. **7 シナリオ一式の検証コマンド（`g1_23dof` 例，`g1_29dof` 時は `--robot_model g1_29dof` へ変更）**<br>
@@ -176,19 +190,23 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
 ## MuJoCo Sim2Sim（`-e mujoco` 環境） <a id="mujoco-sim2sim"></a>
 
 1. **単一プロセス Sim2Sim 推論・動画録画**<br>
-   Genesis で学習したチェックポイント（既定 `logs/checkpoints/model_latest_<robot_model>.pt`）を単一プロセス上で起動した MuJoCo（`third_party/unitree_mujoco/unitree_robots/g1/scene_<23|29>dof.xml`）へ読み込み，`50 Hz` 推論＋`500 Hz` 物理ステップで検証します．
+   Genesis で学習したチェックポイント（`--task` および `--robot_model` に応じて自動選択）を単一プロセス上で起動した MuJoCo（`third_party/unitree_mujoco/unitree_robots/g1/scene_<23|29>dof.xml`）へ読み込み，`50 Hz` 推論＋`500 Hz` 物理ステップで検証します．
    ```bash
    pixi run -e mujoco python -m tasks.sim2sim --robot_model g1_23dof --command 0.6 0.0 0.0 -r logs/sim2sim_g1_23dof_forward.mp4
    ```
+   しゃがみ歩行（`walk_crouch`）モデルを指定高さで評価する場合:
+   ```bash
+   pixi run -e mujoco python -m tasks.sim2sim --task walk_crouch --robot_model g1_23dof --command 0.4 0.0 0.0 --height 0.60 -v
+   ```
    29-DOF モデルを評価・表示する場合:
    ```bash
-   pixi run -e mujoco python -m tasks.sim2sim --robot_model g1_29dof --command 0.6 0.0 0.0 -v
+   pixi run -e mujoco python -m tasks.sim2sim --task walk_crouch --robot_model g1_29dof --command 0.4 0.0 0.0 --height 0.60 -v
    ```
 
 1. **リアルタイムキーボード操縦（`--teleop`）**<br>
-   `--teleop` を付与すると専用の GLFW インタラクティブウィンドウが起動します．安全のため起動直後は **吊り下げ有効（ハング ON）かつポリシー停止状態（`PAUSED`）** で物理時間のみ進行しながら待機し，**`P` キーを押下して初めてポリシーが起動** します．
+   `--teleop` を付与すると専用の GLFW インタラクティブウィンドウが起動します．安全のため起動直後は **吊り下げ有効（ハング ON）かつポリシー停止状態（`PAUSED`）** で物理時間のみ進行しながら待機し，**`P` キーを押下して初めてポリシーが起動** します．`walk_crouch` タスクでは `U` / `J` / `I` キーにより目標高さを滑らかに連続制御できます．
    ```bash
-   pixi run -e mujoco python -m tasks.sim2sim --robot_model g1_23dof --teleop
+   pixi run -e mujoco python -m tasks.sim2sim --task walk_crouch --robot_model g1_23dof --teleop
    ```
 
    |キー|機能|備考|
@@ -201,6 +219,9 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
    |`E`（押し続け）|CW（右旋回）|離すと停止へ復帰|
    |`[W/A/S/D/Q/E]` ＋ `R`|移動速度を上げる|押し続け中の方向成分を段階増速|
    |`[W/A/S/D/Q/E]` ＋ `F`|移動速度を下げる|押し続け中の方向成分を段階減速|
+   |`U`（押し続け）|Crouching Up（目標高さ上昇）|`--height_rate`（既定 `0.15 m/s`）で滑らかに上昇|
+   |`J`（押し続け）|Crouching Down（目標高さ下降）|`--height_rate` で滑らかにしゃがみ下降|
+   |`I`（押下）|Init Pose（目標高さ基準復帰）|`nominal_base_height`（`0.78 m`）へステップ跳躍なしで滑らかに復帰|
    |`9`|ハング（吊り下げ）ON / OFF|既定は ON（吊り下げ状態）|
    |`7` / `8`|吊り下げ長さの短縮 / 延長|吊り下げ高さを `0.1 m` 単位で調整|
    |`P`|ポリシー起動／一時停止|起動時は停止状態（物理時間進行）で待機|
@@ -212,24 +233,29 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
 > 実機 Unitree G1 で実行する際は，必ずクレーン・ガントリーで吊り上げた状態かつ周囲の安全を確保し，ネットワークインタフェース名（`--interface`）を正しく指定してください．
 
 1. **実機デプロイの実行（`g1_23dof` / `g1_29dof`）**<br>
-   Unitree G1 と接続したネットワークインタフェース（例: `enp3s0`）を指定して `tasks.deploy` を起動します．起動時は `MotionSwitcherClient` により内蔵高レベル制御を自動解放し，全関節脱力（`ZERO_TORQUE`）状態で待機します．
+   Unitree G1 と接続したネットワークインタフェース（例: `enp3s0`）を指定して `tasks.deploy` を起動します．起動時は `MotionSwitcherClient` により内蔵高レベル制御を自動解放し，全関節脱力（`ZERO_TORQUE`）状態で待機します．`walk_crouch` ポリシー（12 出力）時は下半身 12 関節をポリシー駆動し，装備された上肢関節（10 関節または 14 関節）は既定姿勢 `default_dof_pos` を PD 保持（`mode=1`）します．
    ```bash
    pixi run -e mujoco python -m tasks.deploy --interface enp3s0 --robot_model g1_23dof
    ```
-   29-DOF モデルをデプロイする場合:
+   `walk_crouch` ポリシー（29-DOF 例）をデプロイする場合:
    ```bash
-   pixi run -e mujoco python -m tasks.deploy --interface enp3s0 --robot_model g1_29dof
+   pixi run -e mujoco python -m tasks.deploy --task walk_crouch --interface enp3s0 --robot_model g1_29dof
    ```
 
 1. **実機安全ステート遷移とワイヤレスリモコン操作**<br>
 
-   |状態 / ボタン|動作|安全機構|
+   |状態 / ボタン / スティック|動作|安全機構・マッピング仕様|
    |:---|:---|:---|
    |`ZERO_TORQUE`|全関節脱力状態で通信・稼働域を確認|全モータ `kp=0, kd=0` 維持（仰向け待機可）|
    |`Start` ボタン|Locked Stand（`DEFAULT_POS`）へ遷移|`--init_duration`（既定 `3.0 s`）かけて立位姿勢へ線形補間・保持（仰向け可）|
-   |`A` ボタン（直立時）|`RUNNING_POLICY` へ遷移|持ち上げて直立確認後，`50 Hz` で Actor 推論・スティック速度指令（`--max_cmd` 上限）を実行|
-   |`B` ボタン|Locked Stand（`DEFAULT_POS`）へ復帰|脱力せずポリシー推論のみ停止し，立位姿勢を PD 保持（`A` で再開可）|
+   |`A` ボタン（直立時）|`RUNNING_POLICY` へ遷移|持ち上げて直立確認後，`50 Hz` で Actor 推論・スティック指令を実行|
+   |`B` ボタン|Locked Stand（`DEFAULT_POS`）へ復帰|脱力せずポリシー推論のみ停止し，目標高さも基準値へ戻して立位保持（`A` で再開可）|
    |`Select` / `L1+R1`|`DAMPING_STOP` へ即座に遷移|安全ダンピング減速後，全脱力して終了|
+   |右スティック上下（`ry`）|前後移動（Forward / Back）|`vx = +ry * max_cmd[0]`|
+   |右スティック左右（`rx`）|左右移動（Right / Left）|`vy = -rx * max_cmd[1]`|
+   |左スティック左右（`lx`）|旋回（CW / CCW）|`wz = -lx * max_cmd[2]`|
+   |左スティック上下（`ly`）|しゃがみ・立ち上がり（Crouching Up / Down）|目標高さゴールを更新し `--height_rate` で滑らかに追従|
+   |十字キー `Up` ボタン|立位基準高さへ復帰|`--height_rate` レート制限で `nominal_base_height` へ滑らかにランプ復帰（急跳躍防止）|
 
 > [!NOTE]
 > 歩行中（`RUNNING_POLICY`）の傾斜角超過（`--max_tilt_deg` 既定 `45.0°`）または `rt/lowstate` 受信途絶（`0.25 s` 超過）を検知した場合は，自動的に `DAMPING_STOP` へ遷移します．CycloneDDS $`\text{Data Distribution Service}`$ の `KeepLast(1)` ポーリング受信・`--cpu_threads`（既定 `1`）・`RUNNING_POLICY` 中の循環 GC $`\text{Garbage Collection}`$ 抑止により高頻度通信下の遅延スパイクを防いでいます．実機運用時は推論スパイク回避のため既定の `--device cpu`，ホスト PC の AC $`\text{Alternating Current}`$ 電源接続または CPU $`\text{Central Processing Unit}`$ ガバナ `performance` 設定，USB-Ethernet 接続時のオートサスペンド無効化を徹底してください．

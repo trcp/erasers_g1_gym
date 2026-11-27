@@ -14,7 +14,12 @@ import yaml
 from rsl_rl.runners import OnPolicyRunner
 
 from gym_modules.robot import UnitreeG1, quat_rotate_inverse, quat_to_rpy
-from tasks.train import VALID_ROBOT_MODELS, resolve_critic_obs_groups_from_checkpoint, resolve_robot_cfg_path
+from tasks.train import (
+    VALID_ROBOT_MODELS,
+    VALID_TASKS,
+    resolve_critic_obs_groups_from_checkpoint,
+    resolve_robot_cfg_path,
+)
 
 
 def main() -> int:
@@ -26,6 +31,12 @@ def main() -> int:
         終了コード（正常終了時は 0）．
     """
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--task",
+        choices=VALID_TASKS,
+        default="walk",
+        help="評価タスク種別（walk または walk_crouch，既定値は walk）",
+    )
     parser.add_argument(
         "--robot_model",
         choices=VALID_ROBOT_MODELS,
@@ -53,6 +64,12 @@ def main() -> int:
         type=float,
         default=None,
         help="固定速度コマンド [vx, vy, wz]（例: 0.6 0.0 0.0）",
+    )
+    parser.add_argument(
+        "--height",
+        type=float,
+        default=None,
+        help="固定目標ベース高さコマンド [m]（例: 0.60）",
     )
     parser.add_argument(
         "--push",
@@ -96,6 +113,10 @@ def main() -> int:
         checkpoint_path = Path(args.checkpoint)
         if not checkpoint_path.is_absolute():
             checkpoint_path = project_root / checkpoint_path
+    elif args.task == "walk_crouch":
+        model_specific_ckpt = project_root / "logs" / "checkpoints" / f"model_latest_{args.robot_model}_walk_crouch.pt"
+        fallback_ckpt = project_root / "logs" / "checkpoints" / "model_latest_walk_crouch.pt"
+        checkpoint_path = model_specific_ckpt if model_specific_ckpt.exists() else fallback_ckpt
     else:
         model_specific_ckpt = project_root / "logs" / "checkpoints" / f"model_latest_{args.robot_model}.pt"
         fallback_ckpt = project_root / "logs" / "checkpoints" / "model_latest.pt"
@@ -104,8 +125,11 @@ def main() -> int:
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
 
-    # 学習設定 YAML の読み込み
-    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / "g1_ppo.yaml"
+    # 環境・学習設定 YAML の読み込み
+    default_env_name = "g1_walk_crouch.yaml" if args.task == "walk_crouch" else "g1_walk.yaml"
+    default_train_name = "g1_ppo_walk_crouch.yaml" if args.task == "walk_crouch" else "g1_ppo.yaml"
+    env_cfg_value = args.env_cfg or str(project_root / "config" / "env" / default_env_name)
+    train_cfg_path = Path(args.train_cfg) if args.train_cfg else project_root / "config" / "train" / default_train_name
     with train_cfg_path.open(encoding="utf-8") as stream:
         train_cfg: dict[str, Any] = yaml.safe_load(stream)
 
@@ -114,7 +138,7 @@ def main() -> int:
     # UnitreeG1 による強化学習並列環境の初期化（通常評価時は外乱プッシュを無効化）
     robot = UnitreeG1(
         config=robot_cfg_value,
-        env_cfg=args.env_cfg,
+        env_cfg=env_cfg_value,
         terrain_cfg=args.terrain,
         num_envs=args.num_envs,
         device=np_device,
@@ -128,9 +152,11 @@ def main() -> int:
     robot.enable_debug_vectors = (bool(record_path) or args.viewer) and (not args.no_vectors)
     env = robot.env
 
-    # 固定速度コマンドが指定された場合は設定して観測履歴を即時同期
+    # 固定速度・高さコマンドが指定された場合は設定して観測履歴を即時同期
     if args.command is not None:
         env.set_fixed_command(args.command)
+    if args.height is not None:
+        env.set_fixed_height(args.height)
 
     # --push が指定された場合は評価中の周期的インパルス外乱プッシュを有効化
     if args.push:
@@ -177,6 +203,9 @@ def main() -> int:
     foot_tilt_history: list[torch.Tensor] = []
     feet_force_history: list[torch.Tensor] = []
     speed_mag_history: list[torch.Tensor] = []
+    cmd_height_history: list[torch.Tensor] = []
+    meas_height_history: list[torch.Tensor] = []
+    height_err_history: list[torch.Tensor] = []
 
     for _step in range(args.steps):
         with torch.no_grad():
@@ -248,6 +277,10 @@ def main() -> int:
         foot_tilt_history.append(foot_tilt_deg.mean(dim=0))
         feet_force_history.append(feet_force_norm.mean(dim=0))
         speed_mag_history.append(torch.norm(lin_local[:, :2], dim=-1).mean(dim=0))
+        if "cmd_height" in extras and "base_height_m" in extras and "height_err_m" in extras:
+            cmd_height_history.append(extras["cmd_height"].detach().mean())
+            meas_height_history.append(extras["base_height_m"].detach().mean())
+            height_err_history.append(torch.square(extras["height_err_m"].detach()).mean())
 
     # 録画停止
     if record_path and out_video_path is not None:
@@ -329,6 +362,11 @@ def main() -> int:
     print(f" 12. Final Yaw Drift             [deg]      : {final_yaw_deg:+7.3f}")
     print(f" 13. Peak / P95 Foot Force [L,R] [N]        : Peak [{peak_force_lr[0]:.1f}, {peak_force_lr[1]:.1f}] | P95 [{p95_force_lr[0]:.1f}, {p95_force_lr[1]:.1f}]")
     print(f" 14. Mean Horizontal Speed |v_xy| [m/s]     : {mean_speed_mag:.4f}")
+    if height_err_history:
+        target_h_mean = float(torch.stack(cmd_height_history).mean().item())
+        meas_h_mean = float(torch.stack(meas_height_history).mean().item())
+        rmse_h = float(torch.sqrt(torch.stack(height_err_history).mean()).item())
+        print(f" 15. Height Target/Meas [m] (RMSE)          : {target_h_mean:.4f} / {meas_h_mean:.4f} (RMSE={rmse_h:.4f} m)")
     print("-" * 72)
     print(f"  Mean step reward                          : {mean_reward:.4f}")
     print(f"  Total falls recorded                      : {fall_count} (fall_down={fall_down_count}, excess_tilt={excess_tilt_count})")
