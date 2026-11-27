@@ -371,7 +371,7 @@ class UnitreeG1(VecEnv):
             if self.record:
                 self._camera = self._scene.add_camera(
                     res=(1280, 720),
-                    pos=(2.2, -2.2, 1.35),
+                    pos=(self._spawn_pos[0] + 2.2, self._spawn_pos[1] - 2.2, self._spawn_pos[2] + 0.56),
                     lookat=(self._spawn_pos[0], self._spawn_pos[1], self._spawn_pos[2] - 0.07),
                     fov=45,
                     GUI=False,
@@ -1142,9 +1142,12 @@ class UnitreeG1(VecEnv):
         default_angles_list = [float(default_angles_dict.get(name, 0.0)) for name in self._joint_names]
         self._default_dof_pos = torch.tensor(default_angles_list, device=target_device, dtype=torch.float32)
 
-        # 単一ロボット制御モードでの録画カメラ追従設定（scene.build() 後のみ有効）
-        if not self._is_env_mode and self._camera is not None:
-            self._camera.follow_entity(self._entity)
+        # 単一ロボット制御モードでの録画カメラ追従・ビューア初期配置（scene.build() 後のみ有効）
+        if not self._is_env_mode:
+            if self._camera is not None:
+                self._camera.follow_entity(self._entity)
+            if self.show_viewer:
+                self._place_viewer_camera()
 
         self._is_setup = True
 
@@ -1330,10 +1333,14 @@ class UnitreeG1(VecEnv):
             if target_env < len(self._scene.envs_offset):
                 envs_offset = np.asarray(self._scene.envs_offset[target_env], dtype=np.float64)
 
-        if isinstance(self.base_pos, torch.Tensor) and target_env < self.base_pos.shape[0]:
-            base_p = self.base_pos[target_env].detach().cpu().numpy()
+        base_pos_buf = getattr(self, "base_pos", None)
+        if isinstance(base_pos_buf, torch.Tensor) and target_env < base_pos_buf.shape[0]:
+            base_p = base_pos_buf[target_env].detach().cpu().numpy()
+        elif getattr(self, "_entity", None) is not None and hasattr(self._entity, "get_pos"):
+            ent_p = self._entity.get_pos()
+            base_p = ent_p[target_env].detach().cpu().numpy() if ent_p.ndim == 2 else ent_p.detach().cpu().numpy()
         else:
-            base_p = np.array([0.0, 0.0, 0.78], dtype=np.float64)
+            base_p = np.asarray(self._spawn_pos, dtype=np.float64)
 
         robot_world_pos = base_p + envs_offset
         lookat = robot_world_pos + np.array([0.0, 0.0, -0.12], dtype=np.float64)
