@@ -7,22 +7,33 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import gc
 import math
 import os
 from pathlib import Path
 import signal
 import struct
-import threading
+import sys
 import time
 from typing import Any
 import xml.etree.ElementTree as ET
 
+# PyTorch/BLAS の OpenMP 多スレッドバリア競合による推論スパイクを防止するため import 前に既定 1 スレッド固定
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
+from cyclonedds.core import Policy, Qos
+from cyclonedds.internal import InvalidSample
+from cyclonedds.sub import DataReader
+from cyclonedds.topic import Topic
 import numpy as np
 import torch
 import yaml
 
 from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient
-from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublisher, ChannelSubscriber
+from unitree_sdk2py.core.channel import ChannelFactory, ChannelFactoryInitialize, ChannelPublisher
 from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowCmd_ as HGLowCmdDefault
 from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
 from unitree_sdk2py.idl.unitree_hg.msg.dds_ import (
@@ -176,8 +187,8 @@ class WirelessRemoteParser:
 
     @staticmethod
     def is_emergency_stop(remote: RemoteState) -> bool:
-        """非常停止トリガ（B / Select / L1+R1 同時押し）を判定する．"""
-        return bool(remote.b or remote.select or (remote.l1 and remote.r1))
+        """非常停止トリガ（Select / L1+R1 同時押し）を判定する．"""
+        return bool(remote.select or (remote.l1 and remote.r1))
 
     @staticmethod
     def to_velocity_command(remote: RemoteState, max_cmd: np.ndarray) -> np.ndarray:
@@ -425,6 +436,44 @@ def analyze_telemetry_log(log_path: Path) -> int:
     return 0
 
 
+def _resolve_dds_participant(domain_id: int) -> Any:
+    """``ChannelFactory`` が初期化した共有 ``DomainParticipant`` を取得する．"""
+    factory = ChannelFactory()
+    participant = getattr(factory, "_ChannelFactory__participant", None)
+    if participant is None:
+        raise RuntimeError(f"ChannelFactory participant is not initialized for domain_id={domain_id}.")
+    return participant
+
+
+class _KeepLastPoller:
+    """CycloneDDS ``DataReader(KeepLast(1))`` から 50 Hz 周期で最新 1 サンプルのみ非ブロッキング取得する．"""
+
+    def __init__(self, participant: Any, topic_name: str, msg_type: Any, max_take: int = 8) -> None:
+        self.topic_name = topic_name
+        self.max_take = max(1, int(max_take))
+        self._topic = Topic(participant, topic_name, msg_type)
+        self._reader: DataReader | None = DataReader(
+            participant,
+            self._topic,
+            qos=Qos(Policy.History.KeepLast(1), Policy.Reliability.BestEffort),
+        )
+
+    def poll_latest(self) -> Any | None:
+        """受信済みサンプルをドレインし最新 1 件（未着時は ``None``）を返す．"""
+        if self._reader is None:
+            return None
+        samples = self._reader.take(self.max_take)
+        latest = None
+        for sample in samples:
+            if not isinstance(sample, InvalidSample):
+                latest = sample
+        return latest
+
+    def close(self) -> None:
+        """``DataReader`` を安全に解放する（終了時 ``take sample error`` 出力を抑止）．"""
+        self._reader = None
+
+
 class G1RealDeployer:
     """Unitree SDK2 Python を用いた Unitree G1 Sim2Real 安全デプロイ制御器．"""
 
@@ -438,6 +487,7 @@ class G1RealDeployer:
         interface: str,
         domain_id: int,
         device: str = "cpu",
+        cpu_threads: int = 1,
         control_dt: float = 0.02,
         init_duration: float = 3.0,
         kp_scale: float = 1.0,
@@ -546,6 +596,13 @@ class G1RealDeployer:
         self.gait_freq = float(gait_cfg.get("frequency", 1.0 / max(1e-6, period)))
 
         self.device = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
+        self.cpu_threads = max(1, int(cpu_threads))
+        if self.device.type == "cpu":
+            torch.set_num_threads(self.cpu_threads)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
         self.policy, obs_dim, act_dim = load_actor_policy(checkpoint_path, train_cfg=train_cfg, device=self.device)
         no_lv_dim = (13 + 3 * self.num_actions) * self.history_len
         with_lv_dim = (16 + 3 * self.num_actions) * self.history_len
@@ -571,7 +628,6 @@ class G1RealDeployer:
 
         self.crc = CRC()
         self.remote_parser = WirelessRemoteParser()
-        self._lock = threading.Lock()
         self._stop_requested = False
 
         self.low_state_count = 0
@@ -618,10 +674,10 @@ class G1RealDeployer:
 
         self.low_cmd = HGLowCmdDefault()
         self.low_cmd_pub: ChannelPublisher | None = None
-        self.low_state_sub: ChannelSubscriber | None = None
-        self.sport_sub: ChannelSubscriber | None = None
-        self.odom_sub: ChannelSubscriber | None = None
-        self.sec_imu_sub: ChannelSubscriber | None = None
+        self.low_state_poller: _KeepLastPoller | None = None
+        self.sport_poller: _KeepLastPoller | None = None
+        self.odom_poller: _KeepLastPoller | None = None
+        self.sec_imu_poller: _KeepLastPoller | None = None
         self.sent_cmd_count = 0
 
         self._warmup_policy()
@@ -635,38 +691,51 @@ class G1RealDeployer:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
 
-    def _on_low_state(self, msg: HGLowState_) -> None:
-        with self._lock:
-            self.low_state_count += 1
-            self.low_state_tick = int(msg.tick)
-            self.last_low_state_mono = time.monotonic()
-            self.mode_machine = int(msg.mode_machine)
-            self.base_quat = np.array([float(msg.imu_state.quaternion[k]) for k in range(4)], dtype=np.float64)
-            self.imu_rpy = np.array([float(msg.imu_state.rpy[k]) for k in range(3)], dtype=np.float64)
-            self.local_ang_vel = np.array([float(msg.imu_state.gyroscope[k]) for k in range(3)], dtype=np.float64)
-            self.imu_acc = np.array([float(msg.imu_state.accelerometer[k]) for k in range(3)], dtype=np.float64)
-            for idx, slot in enumerate(self.dds_slots):
-                ms = msg.motor_state[int(slot)]
-                self.dof_pos[idx] = float(ms.q)
-                self.dof_vel[idx] = float(ms.dq)
-                self.dof_tau_est[idx] = float(ms.tau_est)
-            self.remote_state = self.remote_parser.parse(msg.wireless_remote)
+    def _apply_low_state(self, msg: HGLowState_, rx_mono: float) -> None:
+        self.low_state_count += 1
+        self.low_state_tick = int(msg.tick)
+        self.last_low_state_mono = rx_mono
+        self.mode_machine = int(msg.mode_machine)
+        self.base_quat = np.array([float(msg.imu_state.quaternion[k]) for k in range(4)], dtype=np.float64)
+        self.imu_rpy = np.array([float(msg.imu_state.rpy[k]) for k in range(3)], dtype=np.float64)
+        self.local_ang_vel = np.array([float(msg.imu_state.gyroscope[k]) for k in range(3)], dtype=np.float64)
+        self.imu_acc = np.array([float(msg.imu_state.accelerometer[k]) for k in range(3)], dtype=np.float64)
+        for idx, slot in enumerate(self.dds_slots):
+            ms = msg.motor_state[int(slot)]
+            self.dof_pos[idx] = float(ms.q)
+            self.dof_vel[idx] = float(ms.dq)
+            self.dof_tau_est[idx] = float(ms.tau_est)
+        self.remote_state = self.remote_parser.parse(msg.wireless_remote)
 
-    def _on_sport_state(self, msg: SportModeState_) -> None:
-        with self._lock:
-            self.sport_vel_world = np.array([float(msg.velocity[k]) for k in range(3)], dtype=np.float64)
-            self.sport_vel_mono = time.monotonic()
+    def _poll_dds_state(self) -> bool:
+        """``KeepLast(1)`` リーダ群から最新 DDS メッセージのみ非ブロッキング取り込みする．"""
+        got_low_state = False
+        if self.low_state_poller is not None:
+            low_msg = self.low_state_poller.poll_latest()
+            if low_msg is not None:
+                self._apply_low_state(low_msg, time.monotonic())
+                got_low_state = True
 
-    def _on_odom_state(self, msg: SportModeState_) -> None:
-        with self._lock:
-            self.odom_vel_world = np.array([float(msg.velocity[k]) for k in range(3)], dtype=np.float64)
-            self.odom_vel_mono = time.monotonic()
+        if self.sport_poller is not None:
+            sport_msg = self.sport_poller.poll_latest()
+            if sport_msg is not None:
+                self.sport_vel_world = np.array([float(sport_msg.velocity[k]) for k in range(3)], dtype=np.float64)
+                self.sport_vel_mono = time.monotonic()
 
-    def _on_secondary_imu(self, msg: HGIMUState_) -> None:
-        with self._lock:
-            self.sec_imu_quat = np.array([float(msg.quaternion[k]) for k in range(4)], dtype=np.float64)
-            self.sec_imu_gyro = np.array([float(msg.gyroscope[k]) for k in range(3)], dtype=np.float64)
-            self.sec_imu_mono = time.monotonic()
+        if self.odom_poller is not None:
+            odom_msg = self.odom_poller.poll_latest()
+            if odom_msg is not None:
+                self.odom_vel_world = np.array([float(odom_msg.velocity[k]) for k in range(3)], dtype=np.float64)
+                self.odom_vel_mono = time.monotonic()
+
+        if self.sec_imu_poller is not None:
+            sec_msg = self.sec_imu_poller.poll_latest()
+            if sec_msg is not None:
+                self.sec_imu_quat = np.array([float(sec_msg.quaternion[k]) for k in range(4)], dtype=np.float64)
+                self.sec_imu_gyro = np.array([float(sec_msg.gyroscope[k]) for k in range(3)], dtype=np.float64)
+                self.sec_imu_mono = time.monotonic()
+
+        return got_low_state
 
     def release_high_level_mode(self) -> None:
         """実機の既存スポーツ／高レベルモードを解放し，Low-Level 制御権限を取得する．"""
@@ -686,30 +755,24 @@ class G1RealDeployer:
         print("MotionSwitcher ready (Low-Level control unlocked).")
 
     def init_dds(self) -> None:
-        """CycloneDDS チャネルを初期化し `rt/lowstate` ハンドシェイクを待機する．"""
+        """CycloneDDS チャネルを初期化し ``rt/lowstate`` 初回サンプル受信まで待機する．"""
         ChannelFactoryInitialize(self.domain_id, self.interface)
         self.release_high_level_mode()
 
         self.low_cmd_pub = ChannelPublisher(TOPIC_LOWCMD, HGLowCmd_)
         self.low_cmd_pub.Init()
 
-        self.low_state_sub = ChannelSubscriber(TOPIC_LOWSTATE, HGLowState_)
-        self.low_state_sub.Init(self._on_low_state, 10)
-
-        self.sport_sub = ChannelSubscriber(TOPIC_SPORTMODE, SportModeState_)
-        self.sport_sub.Init(self._on_sport_state, 10)
-
-        self.odom_sub = ChannelSubscriber(TOPIC_ODOMMODE, SportModeState_)
-        self.odom_sub.Init(self._on_odom_state, 10)
-
-        self.sec_imu_sub = ChannelSubscriber(TOPIC_SECONDARY_IMU, HGIMUState_)
-        self.sec_imu_sub.Init(self._on_secondary_imu, 10)
+        participant = _resolve_dds_participant(self.domain_id)
+        self.low_state_poller = _KeepLastPoller(participant, TOPIC_LOWSTATE, HGLowState_)
+        if self.include_actor_lin_vel:
+            self.sport_poller = _KeepLastPoller(participant, TOPIC_SPORTMODE, SportModeState_)
+            self.odom_poller = _KeepLastPoller(participant, TOPIC_ODOMMODE, SportModeState_)
+        self.sec_imu_poller = _KeepLastPoller(participant, TOPIC_SECONDARY_IMU, HGIMUState_)
 
         wait_start = time.monotonic()
         while time.monotonic() - wait_start < 5.0:
-            with self._lock:
-                if self.low_state_count > 0:
-                    return
+            if self._poll_dds_state() and self.low_state_count > 0:
+                return
             time.sleep(0.02)
         raise RuntimeError(
             f"Timed out waiting for '{TOPIC_LOWSTATE}' on interface='{self.interface}', domain_id={self.domain_id}."
@@ -827,26 +890,62 @@ class G1RealDeployer:
             self.low_cmd_pub.Write(cmd)
             self.sent_cmd_count += 1
 
+    def _is_upright(self, base_quat: np.ndarray) -> tuple[bool, float, float]:
+        """ロール・ピッチ角の絶対値が許容傾斜 ``max_tilt_deg`` 以内か判定する．"""
+        rpy_deg = np.abs(quat_to_rpy_np(base_quat) * (180.0 / math.pi))
+        roll_deg = float(rpy_deg[0])
+        pitch_deg = float(rpy_deg[1])
+        return (roll_deg <= self.max_tilt_deg and pitch_deg <= self.max_tilt_deg), roll_deg, pitch_deg
+
     def check_safety(self, base_quat: np.ndarray, last_state_mono: float, now_mono: float) -> str | None:
-        """姿勢角超過および受信途絶ウォッチドッグの異常理由を返す（正常時は ``None``）．"""
+        """受信途絶ウォッチドッグおよび歩行中の姿勢角超過を検査する（正常時は ``None``）．"""
         if self.state in (DeployState.DEFAULT_POS, DeployState.RUNNING_POLICY):
             if (now_mono - last_state_mono) > self.state_timeout_s:
                 return f"LowState timeout ({now_mono - last_state_mono:.3f}s > {self.state_timeout_s:.3f}s)"
-            rpy_deg = np.abs(quat_to_rpy_np(base_quat) * (180.0 / math.pi))
-            if float(rpy_deg[0]) > self.max_tilt_deg or float(rpy_deg[1]) > self.max_tilt_deg:
-                return f"Excessive tilt (roll={rpy_deg[0]:.1f} deg, pitch={rpy_deg[1]:.1f} deg)"
+        # DEFAULT_POS は仰向けからの立ち上げ・持ち上げ待機を許容するため，傾斜遮断は RUNNING_POLICY のみ適用
+        if self.state == DeployState.RUNNING_POLICY:
+            upright, roll_deg, pitch_deg = self._is_upright(base_quat)
+            if not upright:
+                return f"Excessive tilt (roll={roll_deg:.1f} deg, pitch={pitch_deg:.1f} deg)"
         return None
 
+    def _transition_state(self, new_state: DeployState, enter_mono: float, gc_was_enabled: bool) -> float:
+        """ステート遷移を実行し，``RUNNING_POLICY`` 中の循環 GC 停止を抑止・復帰する．"""
+        prev_state = self.state
+        if gc_was_enabled:
+            if prev_state != DeployState.RUNNING_POLICY and new_state == DeployState.RUNNING_POLICY:
+                if gc.isenabled():
+                    gc.disable()
+            elif prev_state == DeployState.RUNNING_POLICY and new_state != DeployState.RUNNING_POLICY:
+                if not gc.isenabled():
+                    gc.enable()
+        self.state = new_state
+        return enter_mono
+
     def run(self) -> int:
-        """実機安全ステートマシン（ZERO_TORQUE -> DEFAULT_POS -> RUNNING_POLICY -> DAMPING_STOP）を実行する．"""
+        """実機安全ステートマシン（ZERO_TORQUE <-> DEFAULT_POS <-> RUNNING_POLICY -> DAMPING_STOP）を実行する．"""
         print(
             f"G1 Sim2Real Deploy [{self.robot_model}] Ready: interface={self.interface}, "
-            f"domain_id={self.domain_id}, slots={len(self.dds_slots)}, inactive={self.inactive_slots}"
+            f"domain_id={self.domain_id}, device={self.device.type}, cpu_threads={torch.get_num_threads()}, "
+            f"slots={len(self.dds_slots)}, inactive={self.inactive_slots}"
         )
+        gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        try:
+            if gov_path.exists() and gov_path.read_text(encoding="utf-8").strip() == "powersave":
+                print(
+                    "CAUTION: CPU scaling_governor is 'powersave'; AC power or 'performance' governor "
+                    "is recommended for deterministic 50 Hz timing.",
+                    file=sys.stderr,
+                )
+        except OSError:
+            pass
         if self.dry_run_lo:
             print("DRY-RUN MODE ('lo' only): ZERO_TORQUE(0.6s) -> DEFAULT_POS -> RUNNING_POLICY -> DAMPING_STOP.")
         else:
-            print("State ZERO_TORQUE: Press [Start] to move to default stance, then [A] to start policy, [B/Select] to stop.")
+            print(
+                "State ZERO_TORQUE: Press [Start] for Locked Stand (DEFAULT_POS), "
+                "[A] (when upright) to start policy, [B] for Locked Stand, [Select/L1+R1] for emergency damping stop."
+            )
 
         def _handle_signal(_sig: int, _frame: Any) -> None:
             self._stop_requested = True
@@ -854,10 +953,16 @@ class G1RealDeployer:
         prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
 
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.collect()
         start_mono = time.monotonic()
         prev_tick_mono = start_mono
+        next_tick_mono = start_mono
         state_enter_mono = start_mono
+        last_jitter_warn_mono = -1e9
         interp_start_q = self.dof_pos.copy()
+        interp_duration = self.init_duration
         policy_steps = 0
 
         try:
@@ -866,36 +971,46 @@ class G1RealDeployer:
                 loop_dt = tick_start - prev_tick_mono if policy_steps > 0 or self.state != DeployState.ZERO_TORQUE else 0.0
                 prev_tick_mono = tick_start
 
-                with self._lock:
-                    base_quat = self.base_quat.copy()
-                    imu_rpy = self.imu_rpy.copy()
-                    local_ang_vel = self.local_ang_vel.copy()
-                    imu_acc = self.imu_acc.copy()
-                    dof_pos = self.dof_pos.copy()
-                    dof_vel = self.dof_vel.copy()
-                    dof_tau_est = self.dof_tau_est.copy()
-                    remote = self.remote_state
-                    low_tick = self.low_state_tick
-                    last_state_mono = self.last_low_state_mono
-                    sport_vel_world = self.sport_vel_world.copy()
-                    odom_vel_world = self.odom_vel_world.copy()
-                    sport_age = (tick_start - self.sport_vel_mono) if self.sport_vel_mono > 0.0 else -1.0
-                    odom_age = (tick_start - self.odom_vel_mono) if self.odom_vel_mono > 0.0 else -1.0
-                    sec_imu_quat = self.sec_imu_quat.copy()
-                    sec_imu_gyro = self.sec_imu_gyro.copy()
-                    sec_imu_age = (tick_start - self.sec_imu_mono) if self.sec_imu_mono > 0.0 else -1.0
-                    local_lin_vel, lv_source_code = self._resolve_local_lin_vel(base_quat, tick_start)
+                self._poll_dds_state()
+                now_state_mono = time.monotonic()
 
-                if self.remote_parser.is_emergency_stop(remote):
+                base_quat = self.base_quat.copy()
+                imu_rpy = self.imu_rpy.copy()
+                local_ang_vel = self.local_ang_vel.copy()
+                imu_acc = self.imu_acc.copy()
+                dof_pos = self.dof_pos.copy()
+                dof_vel = self.dof_vel.copy()
+                dof_tau_est = self.dof_tau_est.copy()
+                remote = self.remote_state
+                low_tick = self.low_state_tick
+                last_state_mono = self.last_low_state_mono
+                sport_vel_world = self.sport_vel_world.copy()
+                odom_vel_world = self.odom_vel_world.copy()
+                sport_age = max(0.0, now_state_mono - self.sport_vel_mono) if self.sport_vel_mono > 0.0 else -1.0
+                odom_age = max(0.0, now_state_mono - self.odom_vel_mono) if self.odom_vel_mono > 0.0 else -1.0
+                sec_imu_quat = self.sec_imu_quat.copy()
+                sec_imu_gyro = self.sec_imu_gyro.copy()
+                sec_imu_age = max(0.0, now_state_mono - self.sec_imu_mono) if self.sec_imu_mono > 0.0 else -1.0
+                local_lin_vel, lv_source_code = self._resolve_local_lin_vel(base_quat, now_state_mono)
+
+                start_pressed = self.remote_parser.rising_edge(remote, "start")
+                a_pressed = self.remote_parser.rising_edge(remote, "a")
+                b_pressed = self.remote_parser.rising_edge(remote, "b")
+
+                if self.state != DeployState.DAMPING_STOP and self.remote_parser.is_emergency_stop(remote):
                     print("Emergency stop button pressed on wireless remote -> transitioning to DAMPING_STOP.")
-                    self.state = DeployState.DAMPING_STOP
-                    state_enter_mono = tick_start
+                    state_enter_mono = self._transition_state(DeployState.DAMPING_STOP, tick_start, gc_was_enabled)
 
-                safety_err = self.check_safety(base_quat, last_state_mono, tick_start)
+                if self.state == DeployState.RUNNING_POLICY and b_pressed:
+                    interp_start_q = dof_pos.copy()
+                    interp_duration = min(1.0, self.init_duration)
+                    state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
+                    print("[B] pressed -> stopping policy and transitioning to DEFAULT_POS (Locked Stand).")
+
+                safety_err = self.check_safety(base_quat, last_state_mono, now_state_mono)
                 if safety_err is not None:
                     print(f"SAFETY INTERLOCK TRIGGERED: {safety_err} -> transitioning to DAMPING_STOP.")
-                    self.state = DeployState.DAMPING_STOP
-                    state_enter_mono = tick_start
+                    state_enter_mono = self._transition_state(DeployState.DAMPING_STOP, tick_start, gc_was_enabled)
 
                 tick_state = self.state
                 cmd_vel_log = np.zeros(3, dtype=np.float64)
@@ -906,17 +1021,15 @@ class G1RealDeployer:
 
                 if tick_state == DeployState.ZERO_TORQUE:
                     self._publish_cmd(self.pack_motor_cmd(None, None, None, active=False))
-                    go_default = self.remote_parser.rising_edge(remote, "start") or (
-                        self.dry_run_lo and (tick_start - state_enter_mono) >= 0.6
-                    )
+                    go_default = start_pressed or (self.dry_run_lo and (tick_start - state_enter_mono) >= 0.6)
                     if go_default:
                         interp_start_q = dof_pos.copy()
-                        self.state = DeployState.DEFAULT_POS
-                        state_enter_mono = tick_start
-                        print("Transition -> DEFAULT_POS (interpolating smoothly to standing pose).")
+                        interp_duration = self.init_duration
+                        state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
+                        print("Transition -> DEFAULT_POS (interpolating smoothly to Locked Stand pose).")
 
                 elif tick_state == DeployState.DEFAULT_POS:
-                    ratio = min(1.0, (tick_start - state_enter_mono) / self.init_duration)
+                    ratio = min(1.0, (tick_start - state_enter_mono) / max(1e-3, interp_duration))
                     cmd_q = (1.0 - ratio) * interp_start_q + ratio * self.default_dof_pos
                     target_q_log = cmd_q.copy()
                     self._publish_cmd(self.pack_motor_cmd(cmd_q, self.kp, self.kd, active=True))
@@ -930,13 +1043,22 @@ class G1RealDeployer:
                     for h in range(self.history_len):
                         self.obs_history[h, :] = obs0
 
-                    go_policy = (ratio >= 1.0) and (
-                        self.remote_parser.rising_edge(remote, "a")
-                        or (self.dry_run_lo and (tick_start - state_enter_mono) >= (self.init_duration + 0.5))
-                    )
+                    go_policy = False
+                    if ratio >= 1.0:
+                        if a_pressed:
+                            upright, roll_deg, pitch_deg = self._is_upright(base_quat)
+                            if upright:
+                                go_policy = True
+                            else:
+                                print(
+                                    f"CAUTION: Ignored [A] because robot is not upright "
+                                    f"(roll={roll_deg:.1f} deg, pitch={pitch_deg:.1f} deg > {self.max_tilt_deg:.1f} deg). "
+                                    "Lift robot upright before starting policy."
+                                )
+                        elif self.dry_run_lo and (tick_start - state_enter_mono) >= (interp_duration + 0.5):
+                            go_policy = True
                     if go_policy:
-                        self.state = DeployState.RUNNING_POLICY
-                        state_enter_mono = tick_start
+                        state_enter_mono = self._transition_state(DeployState.RUNNING_POLICY, tick_start, gc_was_enabled)
                         print("Transition -> RUNNING_POLICY (50 Hz neural policy active).")
 
                 elif tick_state == DeployState.RUNNING_POLICY:
@@ -973,16 +1095,20 @@ class G1RealDeployer:
                     self._publish_cmd(self.pack_motor_cmd(target_q, self.kp, self.kd, active=True))
 
                     if float(np.linalg.norm(cmd_vel)) >= 1e-3:
+                        phase_dt = (
+                            min(max(loop_dt, 0.5 * self.control_dt), 2.5 * self.control_dt)
+                            if policy_steps > 0
+                            else self.control_dt
+                        )
                         self.gait_phase = (
-                            self.gait_phase + 2.0 * math.pi * self.gait_freq * self.control_dt
+                            self.gait_phase + 2.0 * math.pi * self.gait_freq * phase_dt
                         ) % (2.0 * math.pi)
                     else:
                         self.gait_phase = 0.0
                     policy_steps += 1
 
                     if self.dry_run_lo and (tick_start - start_mono) >= self.dry_run_duration:
-                        self.state = DeployState.DAMPING_STOP
-                        state_enter_mono = tick_start
+                        state_enter_mono = self._transition_state(DeployState.DAMPING_STOP, tick_start, gc_was_enabled)
                         print("Dry-run duration reached -> transitioning to DAMPING_STOP.")
 
                 elif tick_state == DeployState.DAMPING_STOP:
@@ -998,7 +1124,7 @@ class G1RealDeployer:
                         loop_dt=loop_dt,
                         infer_dt=infer_dt,
                         lowstate_tick=low_tick,
-                        lowstate_age_s=tick_start - last_state_mono,
+                        lowstate_age_s=max(0.0, now_state_mono - last_state_mono),
                         sport_age_s=sport_age,
                         odom_age_s=odom_age,
                         secondary_imu_age_s=sec_imu_age,
@@ -1025,14 +1151,31 @@ class G1RealDeployer:
                 if stop_after_record:
                     break
 
-                remain = self.control_dt - (time.monotonic() - tick_start)
+                if (
+                    tick_state == DeployState.RUNNING_POLICY
+                    and (infer_dt > 0.010 or loop_dt > (1.5 * self.control_dt))
+                    and (tick_start - last_jitter_warn_mono) >= 2.0
+                ):
+                    print(
+                        f"CAUTION: High timing jitter (loop_dt={loop_dt * 1e3:.2f} ms, infer_dt={infer_dt * 1e3:.2f} ms).",
+                        file=sys.stderr,
+                    )
+                    last_jitter_warn_mono = tick_start
+
+                next_tick_mono += self.control_dt
+                now_after = time.monotonic()
+                remain = next_tick_mono - now_after
                 if remain > 0.0:
                     time.sleep(remain)
+                elif -remain > self.control_dt:
+                    next_tick_mono = now_after
 
             # Ctrl+C による脱出時も最後に必ず安全脱力コマンドを送信
             if self._stop_requested:
                 self._publish_cmd(self.pack_motor_cmd(None, None, None, active=False))
         finally:
+            if gc_was_enabled and not gc.isenabled():
+                gc.enable()
             signal.signal(signal.SIGINT, prev_sigint)
             signal.signal(signal.SIGTERM, prev_sigterm)
             if self.recorder is not None and self.log_dir is not None:
@@ -1046,11 +1189,16 @@ class G1RealDeployer:
         return 0
 
     def close(self) -> None:
-        """DDS パブリッシャ・サブスクライバを安全に終了・解放する．"""
-        for ch in (self.low_cmd_pub, self.low_state_sub, self.sport_sub, self.odom_sub, self.sec_imu_sub):
-            if ch is not None:
+        """DDS パブリッシャ・ポーリングリーダを安全に終了・解放する．"""
+        if self.low_cmd_pub is not None:
+            try:
+                self.low_cmd_pub.Close()
+            except Exception:
+                pass
+        for poller in (self.low_state_poller, self.sport_poller, self.odom_poller, self.sec_imu_poller):
+            if poller is not None:
                 try:
-                    ch.Close()
+                    poller.close()
                 except Exception:
                     pass
 
@@ -1101,6 +1249,12 @@ def main() -> int:
     parser.add_argument("--no_log", action="store_true", help="テレメトリ記録を無効化する")
     parser.add_argument("--analyze_log", type=str, default=None, help="保存済み telemetry.npz を診断解析して終了する")
     parser.add_argument("--device", type=str, default="cpu", help="推論デバイス（既定: cpu）")
+    parser.add_argument(
+        "--cpu_threads",
+        type=int,
+        default=1,
+        help="CPU 推論時の PyTorch スレッド数（既定: 1．OpenMP 競合遅延防止用）",
+    )
     args = parser.parse_args()
 
     project_root = Path(os.environ.get("PIXI_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
@@ -1140,6 +1294,7 @@ def main() -> int:
         interface=args.interface,
         domain_id=args.domain_id,
         device=args.device,
+        cpu_threads=args.cpu_threads,
         control_dt=args.control_dt,
         init_duration=args.init_duration,
         kp_scale=args.kp_scale,
