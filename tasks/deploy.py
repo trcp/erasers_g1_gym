@@ -192,16 +192,46 @@ class WirelessRemoteParser:
         return bool(remote.select or (remote.l1 and remote.r1))
 
     @staticmethod
-    def to_velocity_command(remote: RemoteState, max_cmd: np.ndarray) -> np.ndarray:
+    def resolve_velocity_limits(
+        env_cfg: dict[str, Any],
+        max_cmd: tuple[float, float, float] | None,
+    ) -> tuple[np.ndarray, float]:
+        """環境設定または明示引数から前進・左右・旋回上限 [vx, vy, wz] と後退上限幅を解決する．"""
+        cmd_cfg = env_cfg.get("commands", {})
+        vx_range = cmd_cfg.get("lin_vel_x", [-0.6, 1.5])
+        vy_range = cmd_cfg.get("lin_vel_y", [-0.5, 0.5])
+        wz_range = cmd_cfg.get("ang_vel_yaw", [-1.57, 1.57])
+        if max_cmd is not None:
+            resolved = np.array(
+                [abs(float(max_cmd[0])), abs(float(max_cmd[1])), abs(float(max_cmd[2]))],
+                dtype=np.float64,
+            )
+            return resolved, float(resolved[0])
+        vx_fwd = min(1.5, abs(float(vx_range[1])))
+        vy_max = max(abs(float(vy_range[0])), abs(float(vy_range[1])))
+        wz_max = max(abs(float(wz_range[0])), abs(float(wz_range[1])))
+        resolved = np.array([vx_fwd, vy_max, wz_max], dtype=np.float64)
+        min_vx = min(vx_fwd, abs(float(vx_range[0])))
+        return resolved, float(min_vx)
+
+    @staticmethod
+    def to_velocity_command(
+        remote: RemoteState,
+        max_cmd: np.ndarray,
+        min_vx: float | None = None,
+    ) -> np.ndarray:
         """左右スティック入力をボディ基準速度コマンド [vx, vy, wz] へ変換する．
 
-        - 右スティック上下 (``ry``) -> 前進・後退 (``vx``)
-        - 右スティック左右 (``rx``) -> 左右移動 (``vy = -rx * max_vy``)
-        - 左スティック左右 (``lx``) -> 旋回 (``wz = -lx * max_wz``)
+        - 左スティック上下 (``ly``) -> 前進・後退 (``vx``)
+        - 左スティック左右 (``lx``) -> 左右移動 (``vy = -lx * max_vy``)
+        - 右スティック左右 (``rx``) -> 旋回 (``wz = -rx * max_wz``)
         """
-        vx = float(remote.ry) * float(max_cmd[0])
-        vy = -float(remote.rx) * float(max_cmd[1])
-        wz = -float(remote.lx) * float(max_cmd[2])
+        ly = float(remote.ly)
+        max_vx = float(max_cmd[0])
+        back_scale = max_vx if min_vx is None else min(max_vx, abs(float(min_vx)))
+        vx = ly * (max_vx if ly >= 0.0 else back_scale)
+        vy = -float(remote.lx) * float(max_cmd[1])
+        wz = -float(remote.rx) * float(max_cmd[2])
         return np.array([vx, vy, wz], dtype=np.float64)
 
     @staticmethod
@@ -217,11 +247,11 @@ class WirelessRemoteParser:
         height_rate: float,
         dt: float,
     ) -> tuple[float, float]:
-        """左スティック上下 (``ly``) と ``Up`` ボタンから目標高さをレート制限付きで滑らかに更新する．"""
+        """右スティック上下 (``ry``) と ``Up`` ボタンから目標高さをレート制限付きで滑らかに更新する．"""
         if up_pressed:
             new_goal = float(nominal_height)
         else:
-            new_goal = float(height_goal) + float(remote.ly) * float(height_rate) * float(dt)
+            new_goal = float(height_goal) + float(remote.ry) * float(height_rate) * float(dt)
         new_goal = min(float(max_height), max(float(min_height), new_goal))
 
         max_delta = max(0.0, float(height_rate) * float(dt))
@@ -552,7 +582,7 @@ class G1RealDeployer:
         kp_scale: float = 1.0,
         kd_scale: float = 1.0,
         action_scale_mult: float = 1.0,
-        max_cmd: tuple[float, float, float] = (0.6, 0.3, 0.6),
+        max_cmd: tuple[float, float, float] | None = None,
         max_tilt_deg: float = 45.0,
         state_timeout_s: float = 0.25,
         lin_vel_source: str = "auto",
@@ -575,7 +605,6 @@ class G1RealDeployer:
         self.domain_id = int(domain_id)
         self.control_dt = float(control_dt)
         self.init_duration = max(0.5, float(init_duration))
-        self.max_cmd = np.asarray(max_cmd, dtype=np.float64)
         self.max_tilt_deg = float(max_tilt_deg)
         self.state_timeout_s = float(state_timeout_s)
         self.lin_vel_source = lin_vel_source
@@ -590,6 +619,7 @@ class G1RealDeployer:
             self.robot_cfg: dict[str, Any] = yaml.safe_load(stream)
         with env_cfg_path.open(encoding="utf-8") as stream:
             self.env_cfg: dict[str, Any] = yaml.safe_load(stream)
+        self.max_cmd, self.min_vx = WirelessRemoteParser.resolve_velocity_limits(self.env_cfg, max_cmd)
         train_cfg: dict[str, Any] = {}
         if train_cfg_path is not None and train_cfg_path.exists():
             with train_cfg_path.open(encoding="utf-8") as stream:
@@ -1037,7 +1067,8 @@ class G1RealDeployer:
             f"G1 Sim2Real Deploy [{self.robot_model}] Ready: interface={self.interface}, "
             f"domain_id={self.domain_id}, scope={self.control_scope} (act={self.num_actions}/{self.num_dofs}), "
             f"height_cmd={self.enable_height_cmd}, device={self.device.type}, cpu_threads={torch.get_num_threads()}, "
-            f"slots={len(self.dds_slots)}, inactive={self.inactive_slots}"
+            f"slots={len(self.dds_slots)}, inactive={self.inactive_slots}, "
+            f"max_cmd=[-{self.min_vx:.2f}..+{self.max_cmd[0]:.2f}, ±{self.max_cmd[1]:.2f}, ±{self.max_cmd[2]:.2f}]"
         )
         gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         try:
@@ -1195,7 +1226,7 @@ class G1RealDeployer:
                             else:
                                 self.height_cmd += max_h_delta if h_diff > 0.0 else -max_h_delta
                     else:
-                        cmd_vel = self.remote_parser.to_velocity_command(remote, self.max_cmd)
+                        cmd_vel = self.remote_parser.to_velocity_command(remote, self.max_cmd, min_vx=self.min_vx)
                         self.height_goal, self.height_cmd = self.remote_parser.step_height_command(
                             remote,
                             self.height_goal,
@@ -1382,8 +1413,8 @@ def main() -> int:
         "--max_cmd",
         nargs=3,
         type=float,
-        default=[0.6, 0.3, 0.6],
-        help="スティック最大指令速度 [vx, vy, wz] 上限（既定: 0.6 0.3 0.6）",
+        default=None,
+        help="スティック最大指令速度 [vx, vy, wz] 上限（省略時は env YAML 最大値かつ vx<=1.5 m/s）",
     )
     parser.add_argument("--height_rate", type=float, default=0.15, help="目標高さ変化レート [m/s]（既定: 0.15）")
     parser.add_argument("--max_tilt_deg", type=float, default=45.0, help="異常傾斜安全遮断角度 [deg]（既定: 45.0）")
@@ -1467,7 +1498,7 @@ def main() -> int:
         kp_scale=args.kp_scale,
         kd_scale=args.kd_scale,
         action_scale_mult=args.action_scale_mult,
-        max_cmd=tuple(args.max_cmd),
+        max_cmd=tuple(args.max_cmd) if args.max_cmd is not None else None,
         max_tilt_deg=args.max_tilt_deg,
         lin_vel_source=args.lin_vel_source,
         skip_motion_switcher=args.skip_motion_switcher,
