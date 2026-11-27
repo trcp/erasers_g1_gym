@@ -225,13 +225,14 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
 
    |状態 / ボタン|動作|安全機構|
    |:---|:---|:---|
-   |`ZERO_TORQUE`|全関節脱力状態で通信・稼働域を確認|全モータ `kp=0, kd=0` 維持|
-   |`Start` ボタン|`DEFAULT_POS` へ遷移|`--init_duration`（既定 3.0s）かけて立位姿勢へ線形補間|
-   |`A` ボタン|`RUNNING_POLICY` へ遷移|50 Hz で Actor 推論・スティック速度指令（`--max_cmd` 上限）を実行|
-   |`B` / `Select` / `L1+R1`|`DAMPING_STOP` へ即座に遷移|安全ダンピング減速後，全脱力して終了|
+   |`ZERO_TORQUE`|全関節脱力状態で通信・稼働域を確認|全モータ `kp=0, kd=0` 維持（仰向け待機可）|
+   |`Start` ボタン|Locked Stand（`DEFAULT_POS`）へ遷移|`--init_duration`（既定 `3.0 s`）かけて立位姿勢へ線形補間・保持（仰向け可）|
+   |`A` ボタン（直立時）|`RUNNING_POLICY` へ遷移|持ち上げて直立確認後，`50 Hz` で Actor 推論・スティック速度指令（`--max_cmd` 上限）を実行|
+   |`B` ボタン|Locked Stand（`DEFAULT_POS`）へ復帰|脱力せずポリシー推論のみ停止し，立位姿勢を PD 保持（`A` で再開可）|
+   |`Select` / `L1+R1`|`DAMPING_STOP` へ即座に遷移|安全ダンピング減速後，全脱力して終了|
 
 > [!NOTE]
-> 傾斜角超過（`--max_tilt_deg` 既定 `45.0°`）または `rt/lowstate` 受信途絶（`0.25 s` 超過）を検知した場合は，自動的に `DAMPING_STOP` へ遷移します．実機デプロイ時は推論スパイク回避のため既定の `--device cpu` を使用し，USB-Ethernet 接続時はオートサスペンド無効化と，`DEFAULT_POS` で両足裏が完全に床接地して吊り下げロープが弛んだ状態での `A` ボタン押下（ポリシー開始）を徹底してください．
+> 歩行中（`RUNNING_POLICY`）の傾斜角超過（`--max_tilt_deg` 既定 `45.0°`）または `rt/lowstate` 受信途絶（`0.25 s` 超過）を検知した場合は，自動的に `DAMPING_STOP` へ遷移します．CycloneDDS $`\text{Data Distribution Service}`$ の `KeepLast(1)` ポーリング受信・`--cpu_threads`（既定 `1`）・`RUNNING_POLICY` 中の循環 GC $`\text{Garbage Collection}`$ 抑止により高頻度通信下の遅延スパイクを防いでいます．実機運用時は推論スパイク回避のため既定の `--device cpu`，ホスト PC の AC $`\text{Alternating Current}`$ 電源接続または CPU $`\text{Central Processing Unit}`$ ガバナ `performance` 設定，USB-Ethernet 接続時のオートサスペンド無効化を徹底してください．
 
 1. **実機未接続時のループバック（`lo`）結合テストおよびログ診断**<br>
    実機が手元にない場合でも，端末 1 で MuJoCo-DDS シミュレータを起動し，端末 2 から `--interface lo --skip_motion_switcher --dry_run_lo` を実行することで全ステート遷移を検証できます（`--dry_run_lo` は安全上 `lo` インタフェース以外では拒否されます）．
