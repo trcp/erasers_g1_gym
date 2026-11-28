@@ -72,6 +72,12 @@ def main() -> int:
         help="固定目標ベース高さコマンド [m]（例: 0.60）",
     )
     parser.add_argument(
+        "--pitch",
+        type=float,
+        default=None,
+        help="固定目標骨盤ピッチ角 [rad]（pitch_commands.enabled 時のみ有効）",
+    )
+    parser.add_argument(
         "--push",
         action="store_true",
         help="評価中に周期的なインパルス外乱プッシュを印加してステップリカバリー挙動を検証する",
@@ -152,11 +158,15 @@ def main() -> int:
     robot.enable_debug_vectors = (bool(record_path) or args.viewer) and (not args.no_vectors)
     env = robot.env
 
-    # 固定速度・高さコマンドが指定された場合は設定して観測履歴を即時同期
+    # 固定速度・高さ・骨盤ピッチコマンドが指定された場合は設定して観測履歴を即時同期
     if args.command is not None:
         env.set_fixed_command(args.command)
     if args.height is not None:
         env.set_fixed_height(args.height)
+    if args.pitch is not None:
+        if not env.enable_pitch_cmd:
+            raise ValueError("--pitch is only valid when pitch_commands.enabled is True.")
+        env.set_fixed_pitch(args.pitch)
 
     # --push が指定された場合は評価中の周期的インパルス外乱プッシュを有効化
     if args.push:
@@ -206,6 +216,9 @@ def main() -> int:
     cmd_height_history: list[torch.Tensor] = []
     meas_height_history: list[torch.Tensor] = []
     height_err_history: list[torch.Tensor] = []
+    cmd_pitch_history: list[torch.Tensor] = []
+    meas_pitch_history: list[torch.Tensor] = []
+    pitch_err_history: list[torch.Tensor] = []
 
     for _step in range(args.steps):
         with torch.no_grad():
@@ -281,6 +294,10 @@ def main() -> int:
             cmd_height_history.append(extras["cmd_height"].detach().mean())
             meas_height_history.append(extras["base_height_m"].detach().mean())
             height_err_history.append(torch.square(extras["height_err_m"].detach()).mean())
+        if "cmd_pitch" in extras and "pelvis_pitch_rad" in extras and "pitch_err_rad" in extras:
+            cmd_pitch_history.append(extras["cmd_pitch"].detach().mean())
+            meas_pitch_history.append(extras["pelvis_pitch_rad"].detach().mean())
+            pitch_err_history.append(torch.square(extras["pitch_err_rad"].detach()).mean())
 
     # 録画停止
     if record_path and out_video_path is not None:
@@ -367,6 +384,13 @@ def main() -> int:
         meas_h_mean = float(torch.stack(meas_height_history).mean().item())
         rmse_h = float(torch.sqrt(torch.stack(height_err_history).mean()).item())
         print(f" 15. Height Target/Meas [m] (RMSE)          : {target_h_mean:.4f} / {meas_h_mean:.4f} (RMSE={rmse_h:.4f} m)")
+    if pitch_err_history:
+        target_p_mean = float(torch.stack(cmd_pitch_history).mean().item())
+        meas_p_mean = float(torch.stack(meas_pitch_history).mean().item())
+        rmse_p = float(torch.sqrt(torch.stack(pitch_err_history).mean()).item())
+        print(
+            f" 16. Pelvis Pitch Tgt/Meas [rad] (RMSE)     : {target_p_mean:+.4f} / {meas_p_mean:+.4f} (RMSE={rmse_p:.4f} rad)"
+        )
     print("-" * 72)
     print(f"  Mean step reward                          : {mean_reward:.4f}")
     print(f"  Total falls recorded                      : {fall_count} (fall_down={fall_down_count}, excess_tilt={excess_tilt_count})")

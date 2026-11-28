@@ -56,6 +56,7 @@ TOPIC_LOWSTATE = "rt/lowstate"
 TOPIC_SPORTMODE = "rt/sportmodestate"
 TOPIC_ODOMMODE = "rt/lf/odommodestate"
 TOPIC_SECONDARY_IMU = "rt/secondary_imu"
+TOPIC_ARM_SDK = "rt/arm_sdk"
 
 LIN_VEL_CODE_ZERO = 0
 LIN_VEL_CODE_SPORTMODE = 1
@@ -64,6 +65,7 @@ LIN_VEL_CODE_ODOM = 2
 VALID_G1_MODELS = ("g1_23dof", "g1_29dof")
 VALID_TASKS = ("walk", "walk_crouch")
 G1_NUM_MOTORS = 29
+G1_ARM_SDK_WEIGHT_SLOT = 29
 MODE_PR = 0  # Series Pitch/Roll joint coordinates
 
 # Unitree G1 公式 29 モータスロット対応（unitree_sdk2_python G1JointIndex 準拠）
@@ -304,6 +306,7 @@ class TelemetryRecorder:
         include_actor_lin_vel: bool = False,
         policy_action_indices: np.ndarray | None = None,
         enable_height_cmd: bool = False,
+        enable_pitch_cmd: bool = False,
     ) -> None:
         self.meta: dict[str, Any] = {
             "robot_model": np.array([robot_model]),
@@ -313,6 +316,7 @@ class TelemetryRecorder:
             "default_dof_pos": np.asarray(default_dof_pos, dtype=np.float64),
             "include_actor_lin_vel": np.array([bool(include_actor_lin_vel)], dtype=bool),
             "enable_height_cmd": np.array([bool(enable_height_cmd)], dtype=bool),
+            "enable_pitch_cmd": np.array([bool(enable_pitch_cmd)], dtype=bool),
             "policy_action_indices": np.asarray(
                 policy_action_indices if policy_action_indices is not None else np.arange(len(joint_names)),
                 dtype=np.int32,
@@ -341,6 +345,7 @@ class TelemetryRecorder:
             "odom_vel_world": [],
             "cmd_vel": [],
             "cmd_height": [],
+            "cmd_pitch": [],
             "dof_pos": [],
             "dof_vel": [],
             "dof_tau_est": [],
@@ -353,7 +358,10 @@ class TelemetryRecorder:
 
     def record(self, **sample: Any) -> None:
         for key, buf in self._cols.items():
-            buf.append(sample[key])
+            if key == "cmd_pitch":
+                buf.append(sample.get("cmd_pitch", 0.0))
+            else:
+                buf.append(sample[key])
 
     def save(self, out_dir: Path) -> Path | None:
         if len(self) == 0:
@@ -646,15 +654,26 @@ class G1RealDeployer:
         self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
         height_cfg = self.env_cfg.get("height_commands", {})
         self.enable_height_cmd = bool(height_cfg.get("enabled", False))
+        pitch_cfg = self.env_cfg.get("pitch_commands", {})
+        self.enable_pitch_cmd = bool(pitch_cfg.get("enabled", False))
+        p_range = pitch_cfg.get("pelvis_pitch", [-0.25, 0.61])
+        self.pitch_min = float(p_range[0])
+        self.pitch_max = max(self.pitch_min, float(p_range[1]))
+        self.deep_min_pitch = float(pitch_cfg.get("deep_min_pitch", 0.55))
+        self.pitch_rate = 0.50
+        self.pitch_goal = 0.0
+        self.pitch_cmd = 0.0
+        self.abs_max_pitch_deg = float(self.env_cfg.get("deploy_abs_max_pitch_deg", 65.0))
         gait_cfg = self.env_cfg.get("gait", {})
         self.nominal_base_height = float(gait_cfg.get("nominal_base_height", 0.78))
         h_range = height_cfg.get("base_height", [0.55, 0.78])
         self.height_min = float(h_range[0])
         self.height_max = float(h_range[1])
+        self.walk_min_height = float(height_cfg.get("walk_min_height", self.height_min))
         self.height_goal = self.nominal_base_height
         self.height_cmd = self.nominal_base_height
 
-        cmd_dim = 4 if self.enable_height_cmd else 3
+        cmd_dim = 3 + (1 if self.enable_height_cmd else 0) + (1 if self.enable_pitch_cmd else 0)
         lv_dim = 3 if self.include_actor_lin_vel else 0
         self.single_obs_dim = cmd_dim + 6 + lv_dim + 3 * self.num_actions + 4
         self.num_obs = self.single_obs_dim * self.history_len
@@ -734,24 +753,26 @@ class G1RealDeployer:
         self.num_actions = int(act_dim)
 
         dim_candidates = {
-            (13 + 3 * self.num_actions) * self.history_len: (False, False),
-            (14 + 3 * self.num_actions) * self.history_len: (True, False),
-            (16 + 3 * self.num_actions) * self.history_len: (False, True),
-            (17 + 3 * self.num_actions) * self.history_len: (True, True),
+            (13 + 3 * self.num_actions) * self.history_len: (False, False, False),
+            (14 + 3 * self.num_actions) * self.history_len: (True, False, False),
+            (15 + 3 * self.num_actions) * self.history_len: (True, True, False),
+            (16 + 3 * self.num_actions) * self.history_len: (False, False, True),
+            (17 + 3 * self.num_actions) * self.history_len: (True, False, True),
+            (18 + 3 * self.num_actions) * self.history_len: (True, True, True),
         }
         if obs_dim not in dim_candidates:
             raise ValueError(
                 f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch {self.robot_model} "
                 f"({sorted(dim_candidates.keys())} -> {self.num_actions})."
             )
-        self.enable_height_cmd, self.include_actor_lin_vel = dim_candidates[obs_dim]
+        self.enable_height_cmd, self.enable_pitch_cmd, self.include_actor_lin_vel = dim_candidates[obs_dim]
         if self.include_actor_lin_vel:
             print(
                 f"CAUTION: Legacy checkpoint expects actor lin_vel (obs_dim={obs_dim}); "
                 "real G1 may lack sportmode/odom and fall back to zero lin_vel.",
                 file=sys.stderr,
             )
-        cmd_dim = 4 if self.enable_height_cmd else 3
+        cmd_dim = 3 + (1 if self.enable_height_cmd else 0) + (1 if self.enable_pitch_cmd else 0)
         lv_dim = 3 if self.include_actor_lin_vel else 0
         self.single_obs_dim = cmd_dim + 6 + lv_dim + 3 * self.num_actions + 4
         self.num_obs = self.single_obs_dim * self.history_len
@@ -799,10 +820,27 @@ class G1RealDeployer:
                 include_actor_lin_vel=self.include_actor_lin_vel,
                 policy_action_indices=self.policy_action_indices,
                 enable_height_cmd=self.enable_height_cmd,
+                enable_pitch_cmd=self.enable_pitch_cmd,
             )
             if log_dir is not None
             else None
         )
+
+        # rt/arm_sdk 別プロセス上肢制御状態（脚 0..11 は絶対保護，23-DOF では slot 13 無視＆slot 14 -> pitch_cmd 転送）
+        self.arm_sdk_poller: _KeepLastPoller | None = None
+        self.arm_sdk_timeout_s = 0.50
+        self.arm_sdk_fade_rate = 2.0
+        self.arm_sdk_slew_rate = 2.0
+        self.arm_sdk_target_weight = 0.0
+        self.arm_sdk_alpha = 0.0
+        self.arm_sdk_last_mono = -1e9
+        self.arm_sdk_goal_q = self.default_dof_pos.copy()
+        self.arm_sdk_cmd_q = self.default_dof_pos.copy()
+        self.arm_sdk_slot_active = np.zeros(self.num_dofs, dtype=bool)
+        self.arm_sdk_ext_pitch_active = False
+        self.arm_sdk_ext_pitch_goal = 0.0
+        self._arm_sdk_policy_slot_set = {int(self.dds_slots[i]) for i in self.policy_action_indices}
+        self._arm_sdk_equipped_slot_to_idx = {int(s): idx for idx, s in enumerate(self.dds_slots)}
 
         self.low_cmd = HGLowCmdDefault()
         self.low_cmd_pub: ChannelPublisher | None = None
@@ -867,7 +905,83 @@ class G1RealDeployer:
                 self.sec_imu_gyro = np.array([float(sec_msg.gyroscope[k]) for k in range(3)], dtype=np.float64)
                 self.sec_imu_mono = time.monotonic()
 
+        if self.arm_sdk_poller is not None:
+            arm_msg = self.arm_sdk_poller.poll_latest()
+            if arm_msg is not None:
+                self.apply_arm_sdk_msg(arm_msg, time.monotonic())
+
         return got_low_state
+
+    def apply_arm_sdk_msg(self, msg: Any, rx_mono: float) -> None:
+        """受信した ``rt/arm_sdk`` (``LowCmd_``) から上肢目標角・重み・仮想胴体ピッチを取り込む．"""
+        raw_weight = float(msg.motor_cmd[G1_ARM_SDK_WEIGHT_SLOT].q)
+        self.arm_sdk_target_weight = float(np.clip(raw_weight, 0.0, 1.0))
+        self.arm_sdk_last_mono = float(rx_mono)
+
+        for slot, idx in self._arm_sdk_equipped_slot_to_idx.items():
+            if slot in self._arm_sdk_policy_slot_set:
+                continue
+            mc = msg.motor_cmd[slot]
+            if float(mc.kp) > 0.0 or int(mc.mode) != 0:
+                lo = float(self.dof_lower[idx])
+                hi = float(self.dof_upper[idx])
+                self.arm_sdk_goal_q[idx] = float(np.clip(float(mc.q), lo, hi))
+                self.arm_sdk_slot_active[idx] = True
+            else:
+                self.arm_sdk_slot_active[idx] = False
+
+        if 14 not in self._arm_sdk_equipped_slot_to_idx:
+            mc14 = msg.motor_cmd[14]
+            if float(mc14.kp) > 0.0 or int(mc14.mode) != 0 or abs(float(mc14.q)) > 1e-6:
+                self.arm_sdk_ext_pitch_active = True
+                self.arm_sdk_ext_pitch_goal = float(np.clip(float(mc14.q), self.pitch_min, self.pitch_max))
+            else:
+                self.arm_sdk_ext_pitch_active = False
+                self.arm_sdk_ext_pitch_goal = 0.0
+
+    def step_arm_sdk_state(self, now_mono: float, dt: float) -> float:
+        """``rt/arm_sdk`` の鮮度・フェード重み・関節目標スルーレートおよび ``pitch_goal`` を 1 ステップ更新する．"""
+        dt_pos = max(0.0, float(dt))
+        is_fresh = (float(now_mono) - self.arm_sdk_last_mono) <= self.arm_sdk_timeout_s
+        tgt_alpha = self.arm_sdk_target_weight if is_fresh else 0.0
+        max_alpha_step = self.arm_sdk_fade_rate * dt_pos
+        self.arm_sdk_alpha = float(
+            np.clip(self.arm_sdk_alpha + np.clip(tgt_alpha - self.arm_sdk_alpha, -max_alpha_step, max_alpha_step), 0.0, 1.0)
+        )
+        alpha = self.arm_sdk_alpha
+        max_j_step = self.arm_sdk_slew_rate * dt_pos
+        for slot, idx in self._arm_sdk_equipped_slot_to_idx.items():
+            if slot in self._arm_sdk_policy_slot_set:
+                continue
+            goal_val = float(self.arm_sdk_goal_q[idx]) if (is_fresh and self.arm_sdk_slot_active[idx]) else float(
+                self.default_dof_pos[idx]
+            )
+            self.arm_sdk_cmd_q[idx] += float(np.clip(goal_val - self.arm_sdk_cmd_q[idx], -max_j_step, max_j_step))
+
+        if 14 not in self._arm_sdk_equipped_slot_to_idx and self.enable_pitch_cmd:
+            if alpha > 1e-6 and is_fresh and self.arm_sdk_ext_pitch_active:
+                self.pitch_goal = float(alpha * self.arm_sdk_ext_pitch_goal)
+            else:
+                self.pitch_goal = 0.0
+        return alpha
+
+    def apply_arm_sdk_upper_blend(self, target_q: np.ndarray) -> np.ndarray:
+        """``step_arm_sdk_state`` 更新済み状態で上肢目標角を ``target_q`` へ線形ブレンドする（脚不変）．"""
+        out = np.asarray(target_q, dtype=np.float64).copy()
+        alpha = float(self.arm_sdk_alpha)
+        if alpha <= 1e-6:
+            return out
+        for slot, idx in self._arm_sdk_equipped_slot_to_idx.items():
+            if slot in self._arm_sdk_policy_slot_set:
+                continue
+            if idx < len(out):
+                out[idx] = (1.0 - alpha) * out[idx] + alpha * float(self.arm_sdk_cmd_q[idx])
+        return out
+
+    def blend_upper_body(self, target_q: np.ndarray, now_mono: float, dt: float) -> np.ndarray:
+        """``rt/arm_sdk`` の上肢指令をタイムアウト・フェード付きでブレンドする統合ヘルパ（テスト・単発呼出用）．"""
+        self.step_arm_sdk_state(now_mono, dt)
+        return self.apply_arm_sdk_upper_blend(target_q)
 
     def release_high_level_mode(self) -> None:
         """実機の既存スポーツ／高レベルモードを解放し，Low-Level 制御権限を取得する．"""
@@ -900,6 +1014,7 @@ class G1RealDeployer:
             self.sport_poller = _KeepLastPoller(participant, TOPIC_SPORTMODE, SportModeState_)
             self.odom_poller = _KeepLastPoller(participant, TOPIC_ODOMMODE, SportModeState_)
         self.sec_imu_poller = _KeepLastPoller(participant, TOPIC_SECONDARY_IMU, HGIMUState_)
+        self.arm_sdk_poller = _KeepLastPoller(participant, TOPIC_ARM_SDK, HGLowCmd_)
 
         wait_start = time.monotonic()
         while time.monotonic() - wait_start < 5.0:
@@ -943,6 +1058,7 @@ class G1RealDeployer:
         dof_pos: np.ndarray,
         dof_vel: np.ndarray,
         target_height: float | None = None,
+        target_pitch: float | None = None,
     ) -> np.ndarray:
         """実機センサ値から 1 フレーム Actor 観測ベクトルを構築する．"""
         projected_gravity = get_gravity_orientation_np(base_quat)
@@ -965,6 +1081,9 @@ class G1RealDeployer:
         if self.enable_height_cmd:
             h_val = self.height_cmd if target_height is None else float(target_height)
             parts.append(np.array([h_val - self.nominal_base_height], dtype=np.float64))
+        if self.enable_pitch_cmd:
+            p_val = self.pitch_cmd if target_pitch is None else float(target_pitch)
+            parts.append(np.array([p_val], dtype=np.float64))
         parts.extend(
             [
                 projected_gravity,
@@ -1029,12 +1148,18 @@ class G1RealDeployer:
             self.low_cmd_pub.Write(cmd)
             self.sent_cmd_count += 1
 
-    def _is_upright(self, base_quat: np.ndarray) -> tuple[bool, float, float]:
-        """ロール・ピッチ角の絶対値が許容傾斜 ``max_tilt_deg`` 以内か判定する．"""
-        rpy_deg = np.abs(quat_to_rpy_np(base_quat) * (180.0 / math.pi))
-        roll_deg = float(rpy_deg[0])
-        pitch_deg = float(rpy_deg[1])
-        return (roll_deg <= self.max_tilt_deg and pitch_deg <= self.max_tilt_deg), roll_deg, pitch_deg
+    def _is_upright(self, base_quat: np.ndarray, target_pitch_rad: float = 0.0) -> tuple[bool, float, float]:
+        """ロール絶対値および（目標ピッチ基準）ピッチ偏差が許容範囲内か判定する．"""
+        rpy_deg = quat_to_rpy_np(base_quat) * (180.0 / math.pi)
+        roll_deg = abs(float(rpy_deg[0]))
+        signed_pitch_deg = float(rpy_deg[1])
+        rel_pitch_deg = abs(signed_pitch_deg - math.degrees(float(target_pitch_rad)))
+        ok = (
+            roll_deg <= self.max_tilt_deg
+            and rel_pitch_deg <= self.max_tilt_deg
+            and abs(signed_pitch_deg) <= self.abs_max_pitch_deg
+        )
+        return ok, roll_deg, abs(signed_pitch_deg)
 
     def check_safety(self, base_quat: np.ndarray, last_state_mono: float, now_mono: float) -> str | None:
         """受信途絶ウォッチドッグおよび歩行中の姿勢角超過を検査する（正常時は ``None``）．"""
@@ -1043,9 +1168,13 @@ class G1RealDeployer:
                 return f"LowState timeout ({now_mono - last_state_mono:.3f}s > {self.state_timeout_s:.3f}s)"
         # DEFAULT_POS は仰向けからの立ち上げ・持ち上げ待機を許容するため，傾斜遮断は RUNNING_POLICY のみ適用
         if self.state == DeployState.RUNNING_POLICY:
-            upright, roll_deg, pitch_deg = self._is_upright(base_quat)
+            target_pitch = self.pitch_cmd if self.enable_pitch_cmd else 0.0
+            upright, roll_deg, pitch_deg = self._is_upright(base_quat, target_pitch_rad=target_pitch)
             if not upright:
-                return f"Excessive tilt (roll={roll_deg:.1f} deg, pitch={pitch_deg:.1f} deg)"
+                return (
+                    f"Excessive tilt (roll={roll_deg:.1f} deg, pitch={pitch_deg:.1f} deg, "
+                    f"target_pitch={math.degrees(target_pitch):+.1f} deg)"
+                )
         return None
 
     def _transition_state(self, new_state: DeployState, enter_mono: float, gc_was_enabled: bool) -> float:
@@ -1148,6 +1277,9 @@ class G1RealDeployer:
                     interp_duration = min(1.0, self.init_duration)
                     self.height_goal = self.nominal_base_height
                     self.height_cmd = self.nominal_base_height
+                    self.pitch_goal = 0.0
+                    self.pitch_cmd = 0.0
+                    self.arm_sdk_alpha = 0.0
                     state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
                     print("[B] pressed -> stopping policy and transitioning to DEFAULT_POS (Locked Stand).")
 
@@ -1159,6 +1291,7 @@ class G1RealDeployer:
                 tick_state = self.state
                 cmd_vel_log = np.zeros(3, dtype=np.float64)
                 cmd_height_log = float(self.height_cmd)
+                cmd_pitch_log = float(self.pitch_cmd)
                 target_q_log = dof_pos.copy()
                 raw_action_log = np.zeros(self.num_actions, dtype=np.float64)
                 infer_dt = 0.0
@@ -1172,6 +1305,9 @@ class G1RealDeployer:
                         interp_duration = self.init_duration
                         self.height_goal = self.nominal_base_height
                         self.height_cmd = self.nominal_base_height
+                        self.pitch_goal = 0.0
+                        self.pitch_cmd = 0.0
+                        self.arm_sdk_alpha = 0.0
                         state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
                         print("Transition -> DEFAULT_POS (interpolating smoothly to Locked Stand pose).")
 
@@ -1238,8 +1374,35 @@ class G1RealDeployer:
                             height_rate=self.height_rate,
                             dt=self.control_dt,
                         )
+                    if self.enable_height_cmd and self.height_cmd < (self.walk_min_height - 1e-4):
+                        cmd_vel[:] = 0.0
+
+                    self.step_arm_sdk_state(now_state_mono, self.control_dt)
+                    if self.enable_pitch_cmd:
+                        if self.enable_height_cmd and self.walk_min_height > self.height_min + 1e-4:
+                            deep_alpha = min(
+                                1.0,
+                                max(
+                                    0.0,
+                                    (self.walk_min_height - self.height_cmd)
+                                    / max(1e-3, self.walk_min_height - self.height_min),
+                                ),
+                            )
+                            min_req_pitch = self.deep_min_pitch * deep_alpha
+                        else:
+                            min_req_pitch = 0.0
+                        eff_p_goal = float(np.clip(max(self.pitch_goal, min_req_pitch), self.pitch_min, self.pitch_max))
+                        max_p_step = self.pitch_rate * self.control_dt
+                        self.pitch_cmd = float(
+                            np.clip(
+                                self.pitch_cmd + np.clip(eff_p_goal - self.pitch_cmd, -max_p_step, max_p_step),
+                                self.pitch_min,
+                                self.pitch_max,
+                            )
+                        )
                     cmd_vel_log = cmd_vel.copy()
                     cmd_height_log = float(self.height_cmd)
+                    cmd_pitch_log = float(self.pitch_cmd)
                     single_obs = self.build_single_obs(
                         cmd_vel,
                         base_quat,
@@ -1248,6 +1411,7 @@ class G1RealDeployer:
                         dof_pos,
                         dof_vel,
                         target_height=self.height_cmd,
+                        target_pitch=self.pitch_cmd,
                     )
                     self.obs_history = np.roll(self.obs_history, shift=-1, axis=0)
                     self.obs_history[-1, :] = single_obs
@@ -1269,6 +1433,7 @@ class G1RealDeployer:
                         self.default_dof_pos[act_idx] + self.action_scales[act_idx] * clipped_action
                     )
                     target_q = np.clip(target_q, self.dof_lower, self.dof_upper)
+                    target_q = self.apply_arm_sdk_upper_blend(target_q)
                     target_q_log = target_q.copy()
                     self.target_dof_pos = target_q
                     self._publish_cmd(self.pack_motor_cmd(target_q, self.kp, self.kd, active=True))
@@ -1321,6 +1486,7 @@ class G1RealDeployer:
                         odom_vel_world=odom_vel_world,
                         cmd_vel=cmd_vel_log,
                         cmd_height=cmd_height_log,
+                        cmd_pitch=cmd_pitch_log,
                         dof_pos=dof_pos,
                         dof_vel=dof_vel,
                         dof_tau_est=dof_tau_est,
@@ -1375,7 +1541,13 @@ class G1RealDeployer:
                 self.low_cmd_pub.Close()
             except Exception:
                 pass
-        for poller in (self.low_state_poller, self.sport_poller, self.odom_poller, self.sec_imu_poller):
+        for poller in (
+            self.low_state_poller,
+            self.sport_poller,
+            self.odom_poller,
+            self.sec_imu_poller,
+            self.arm_sdk_poller,
+        ):
             if poller is not None:
                 try:
                     poller.close()

@@ -109,17 +109,19 @@ def g1_symmetry_augmentation(
         single_dim = policy_obs.shape[1] // history_len
         base_overhead = single_dim - 3 * n_act
         dim_flags = {
-            13: (False, False),
-            14: (True, False),
-            16: (False, True),
-            17: (True, True),
+            13: (False, False, False),
+            14: (True, False, False),
+            15: (True, True, False),
+            16: (False, False, True),
+            17: (True, False, True),
+            18: (True, True, True),
         }
         if base_overhead not in dim_flags:
             raise ValueError(
                 f"g1_symmetry_augmentation unsupported single_dim={single_dim} for n_act={n_act} "
-                f"(expected 3*n_act + {{13, 14, 16, 17}})"
+                f"(expected 3*n_act + {{13, 14, 15, 16, 17, 18}})"
             )
-        has_height_cmd, has_lin_vel = dim_flags[base_overhead]
+        has_height_cmd, has_pitch_cmd, has_lin_vel = dim_flags[base_overhead]
 
         perm = torch.tensor(perm_tuple, device=device, dtype=torch.long)
         signs = torch.tensor(signs_tuple, device=device, dtype=dtype)
@@ -134,6 +136,10 @@ def g1_symmetry_augmentation(
         mirrored_frames[..., 0:3] = frames[..., 0:3] * cmd_signs
         off = 3
         if has_height_cmd:
+            mirrored_frames[..., off : off + 1] = frames[..., off : off + 1]
+            off += 1
+        if has_pitch_cmd:
+            # 目標骨盤ピッチ角は XZ 平面対称不変量（符号 +1.0）
             mirrored_frames[..., off : off + 1] = frames[..., off : off + 1]
             off += 1
         mirrored_frames[..., off : off + 3] = frames[..., off : off + 3] * grav_signs
@@ -186,6 +192,16 @@ def g1_symmetry_augmentation(
         actions_aug = torch.cat([actions, mirrored_actions], dim=0)
 
     return obs_aug, actions_aug
+
+
+def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """ボディ局所座標系のベクトルをクォータニオン (w, x, y, z) でワールド座標系に変換する．"""
+    w = q[:, 0:1]
+    xyz = q[:, 1:4]
+    a = v * (2.0 * w**2 - 1.0)
+    b = torch.cross(xyz, v, dim=-1) * (2.0 * w)
+    c = xyz * (2.0 * torch.sum(xyz * v, dim=-1, keepdim=True))
+    return a + b + c
 
 
 def quat_rotate_inverse(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -306,7 +322,9 @@ class UnitreeG1(VecEnv):
             idx for idx, name in enumerate(self._joint_names) if any(k in name for k in ("hip_", "knee", "ankle_"))
         )
         self._arm_indices: tuple[int, ...] = tuple(
-            idx for idx, name in enumerate(self._joint_names) if any(k in name for k in ("shoulder_", "elbow", "wrist_"))
+            idx
+            for idx, name in enumerate(self._joint_names)
+            if any(k in name for k in ("waist_", "shoulder_", "elbow", "wrist_"))
         )
         self.control_scope: str = "full_body"
         self._action_indices: tuple[int, ...] = tuple(range(self.num_dofs))
@@ -315,6 +333,8 @@ class UnitreeG1(VecEnv):
             torch.tensor(self._arm_indices, device=self.device, dtype=torch.long) if self._arm_indices else None
         )
         self._squat_relax_act_mask: torch.Tensor | None = None
+        self._squat_hip_align_act_mask: torch.Tensor | None = None
+        self._upper_pose_scale: torch.Tensor | None = None
         self._action_scale: float = float(self._cfg.get("default_action_scale", self._cfg.get("action_scale", 0.22)))
         self._action_scales: torch.Tensor | None = None
         self.foot_height_offset: float = float(self._cfg.get("foot_height_offset", 0.035))
@@ -340,14 +360,20 @@ class UnitreeG1(VecEnv):
         self._batched_physics_info: bool = False
         self._base_armature: torch.Tensor | None = None
         self._base_damping: torch.Tensor | None = None
+        self._base_frictionloss: torch.Tensor | None = None
         self._dr_mass_link_ids: list[int] = []
+        self._dr_wrist_link_ids: list[int] = []
         self._base_link_mass: torch.Tensor | None = None
+        self._base_wrist_mass: torch.Tensor | None = None
         self._base_link_com: torch.Tensor | None = None
         self._is_setup: bool = False
         self._terrain: TerrainGenerator | None = None
         self._fixed_command: torch.Tensor | None = None
         self._fixed_height: float | None = None
+        self._fixed_pitch: float | None = None
         self._fixed_upper_arm_targets: torch.Tensor | None = None
+        self.enable_height_cmd: bool = False
+        self.enable_pitch_cmd: bool = False
         self.enable_push: bool = not record
         self._eval_push_override: bool = False
         self.enable_debug_vectors: bool = False
@@ -417,11 +443,23 @@ class UnitreeG1(VecEnv):
                 device=self.device,
                 dtype=torch.bool,
             )
+            self._squat_hip_align_act_mask = torch.tensor(
+                [
+                    any(k in self._joint_names[i] for k in ("hip_roll", "hip_yaw"))
+                    for i in self._action_indices
+                ]
+                if self._joint_names
+                else [False] * self.num_actions,
+                device=self.device,
+                dtype=torch.bool,
+            )
 
             height_cfg = self.env_cfg.get("height_commands", {})
             self.enable_height_cmd = bool(height_cfg.get("enabled", False))
             h_range = height_cfg.get("base_height", [0.55, 0.78])
             self.height_cmd_range = (float(h_range[0]), float(h_range[1]))
+            self.walk_min_height = float(height_cfg.get("walk_min_height", self.height_cmd_range[0]))
+            self.deep_crouch_prob = float(height_cfg.get("deep_crouch_prob", 0.0))
             self.height_nominal_prob = float(height_cfg.get("nominal_prob", 0.25))
             self.height_curriculum_start = float(height_cfg.get("curriculum_start", 0.3))
             self.height_curriculum_iters = max(1, int(height_cfg.get("curriculum_iters", 3000)))
@@ -429,10 +467,21 @@ class UnitreeG1(VecEnv):
             self.vel_sigma_max_scale = float(height_cfg.get("vel_sigma_max_scale", 2.0))
             self.squat_pose_std_threshold = float(height_cfg.get("squat_pose_std_threshold", 0.02))
             self.squat_pose_std_min = float(height_cfg.get("squat_pose_std_min", 1.0))
+            self.squat_hip_align_std_min = float(height_cfg.get("squat_hip_align_std_min", 0.0))
+
+            pitch_cfg = self.env_cfg.get("pitch_commands", {})
+            self.enable_pitch_cmd = bool(pitch_cfg.get("enabled", False))
+            p_range = pitch_cfg.get("pelvis_pitch", [-0.25, 0.61])
+            self.pitch_cmd_range: tuple[float, float] = (float(p_range[0]), float(p_range[1]))
+            self.deep_min_pitch = float(pitch_cfg.get("deep_min_pitch", 0.55))
+            self.pitch_nominal_prob = float(pitch_cfg.get("nominal_prob", 0.25))
+            self.pitch_curriculum_start = float(pitch_cfg.get("curriculum_start", 0.3))
+            self.pitch_curriculum_iters = max(1, int(pitch_cfg.get("curriculum_iters", 3000)))
+            self.pitch_pose_std_threshold = float(pitch_cfg.get("pitch_pose_std_threshold", 0.03))
 
             obs_cfg = self.env_cfg.get("obs", {})
             self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
-            cmd_dim = 4 if self.enable_height_cmd else 3
+            cmd_dim = 3 + (1 if self.enable_height_cmd else 0) + (1 if self.enable_pitch_cmd else 0)
             lv_dim = 3 if self.include_actor_lin_vel else 0
             self.single_obs_dim = cmd_dim + 3 + 3 + lv_dim + 3 * self.num_actions + 4
             self.num_obs = self.single_obs_dim * self.history_len
@@ -442,6 +491,8 @@ class UnitreeG1(VecEnv):
             self.term_cfg = self.env_cfg.get("termination", {})
             self.obs_scales = self.env_cfg.get("obs_scales", {})
             self.domain_rand_cfg = self.env_cfg.get("domain_rand", {})
+            self.orientation_reference = str(self.env_cfg.get("orientation_reference", "torso")).strip().lower()
+            self.check_torso_tilt = bool(self.term_cfg.get("check_torso_tilt", True))
 
             # Domain Randomization 設定の展開
             self.randomize_friction = bool(self.domain_rand_cfg.get("randomize_friction", True))
@@ -464,6 +515,9 @@ class UnitreeG1(VecEnv):
             self.randomize_damping = bool(self.domain_rand_cfg.get("randomize_damping", False))
             damp_r = self.domain_rand_cfg.get("damping_scale_range", [0.7, 1.5])
             self.damping_scale_range = (float(damp_r[0]), float(damp_r[1]))
+            self.randomize_frictionloss = bool(self.domain_rand_cfg.get("randomize_frictionloss", False))
+            fl_r = self.domain_rand_cfg.get("frictionloss_scale_range", [0.5, 3.0])
+            self.frictionloss_scale_range = (float(fl_r[0]), float(fl_r[1]))
             self.randomize_action_delay = bool(self.domain_rand_cfg.get("randomize_action_delay", False))
             self.max_delay_steps = max(0, int(self.domain_rand_cfg.get("max_delay_steps", 1)))
             self.push_robots = bool(self.domain_rand_cfg.get("push_robots", True))
@@ -482,11 +536,38 @@ class UnitreeG1(VecEnv):
             self.dof_vel_noise = float(self.domain_rand_cfg.get("dof_vel_noise", 0.30))
             self.randomize_upper_arms = bool(self.domain_rand_cfg.get("randomize_upper_arms", False))
             self.arm_pose_scale = float(self.domain_rand_cfg.get("arm_pose_scale", 0.7))
+            self.waist_pose_scale = float(self.domain_rand_cfg.get("waist_pose_scale", 0.85))
+            self._upper_pose_scale = (
+                torch.tensor(
+                    [
+                        self.waist_pose_scale if "waist_" in self._joint_names[idx] else self.arm_pose_scale
+                        for idx in self._arm_indices
+                    ],
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                if self._arm_indices
+                else None
+            )
             self.arm_nominal_prob = float(self.domain_rand_cfg.get("arm_nominal_prob", 0.25))
             self.arm_curriculum_start = float(self.domain_rand_cfg.get("arm_curriculum_start", 0.3))
             self.arm_curriculum_end = float(self.domain_rand_cfg.get("arm_curriculum_end", 1.0))
             self.arm_curriculum_iters = max(1, int(self.domain_rand_cfg.get("arm_curriculum_iters", 3000)))
             self.arm_slew_rate = float(self.domain_rand_cfg.get("arm_slew_rate", 1.5))
+
+            # 手先付加質量および持続外力レンチ DR 設定
+            self.randomize_wrist_mass = bool(self.domain_rand_cfg.get("randomize_wrist_mass", False))
+            wm_r = self.domain_rand_cfg.get("wrist_added_mass_range", [0.0, 2.0])
+            self.wrist_added_mass_range = (float(wm_r[0]), float(wm_r[1]))
+            self.wrist_mass_nominal_prob = float(self.domain_rand_cfg.get("wrist_mass_nominal_prob", 0.25))
+            self.randomize_external_wrench = bool(self.domain_rand_cfg.get("randomize_external_wrench", False))
+            ew_int = self.domain_rand_cfg.get("external_wrench_interval_range", [4.0, 8.0])
+            self.external_wrench_interval_range = (float(ew_int[0]), float(ew_int[1]))
+            self.external_wrench_zero_prob = float(self.domain_rand_cfg.get("external_wrench_zero_prob", 0.35))
+            ew_xy = self.domain_rand_cfg.get("external_wrench_force_xy", [-15.0, 15.0])
+            self.external_wrench_force_xy = (float(ew_xy[0]), float(ew_xy[1]))
+            ew_z = self.domain_rand_cfg.get("external_wrench_force_z", [-25.0, 5.0])
+            self.external_wrench_force_z = (float(ew_z[0]), float(ew_z[1]))
 
             curriculum_cfg = self.env_cfg.get("curriculum", {})
             self.enable_velocity_curriculum = bool(curriculum_cfg.get("enable_velocity_curriculum", True))
@@ -699,8 +780,11 @@ class UnitreeG1(VecEnv):
         self.height_commands = torch.full(
             (self.num_envs,), self.nominal_base_height, device=self.device, dtype=torch.float32
         )
+        self.pitch_commands = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.command_time = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.is_standing = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self._ext_wrench_force = torch.zeros(self.num_envs, 1, 3, device=self.device, dtype=torch.float32)
+        self._ext_wrench_timer = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
 
         n_arms = len(self._arm_indices)
         self.upper_arm_targets = torch.zeros(self.num_envs, n_arms, device=self.device, dtype=torch.float32)
@@ -932,6 +1016,17 @@ class UnitreeG1(VecEnv):
             for h in range(self.history_len):
                 self.obs_history_buf[:, h, :] = single_obs
 
+    def _compute_deep_min_pitch(self, heights: torch.Tensor) -> torch.Tensor:
+        """深しゃがみ域（walk_min_height 未満）で要求する最小前傾ピッチ角 [rad] を返す．"""
+        if not (self.enable_height_cmd and self.walk_min_height > self.height_cmd_range[0] + 1e-4):
+            return torch.zeros_like(heights)
+        deep_alpha = torch.clamp(
+            (self.walk_min_height - heights) / max(1e-3, self.walk_min_height - self.height_cmd_range[0]),
+            0.0,
+            1.0,
+        )
+        return self.deep_min_pitch * deep_alpha
+
     def set_fixed_height(self, height: float | None) -> None:
         """評価時などに全環境の目標ベース高さ [m] を固定し，観測履歴を即時同期する．"""
         if height is None:
@@ -944,6 +1039,38 @@ class UnitreeG1(VecEnv):
 
         if self._is_env_mode:
             self.height_commands.fill_(self._fixed_height)
+            if self.enable_height_cmd and self._fixed_height < self.walk_min_height - 1e-4:
+                self.commands.zero_()
+                self.is_standing.fill_(True)
+                self.gait_phase.zero_()
+            elif self._fixed_command is not None:
+                self.commands[:] = self._fixed_command.unsqueeze(0)
+                cmd_norm = float(torch.norm(self._fixed_command).item())
+                self.is_standing.fill_(cmd_norm < 1e-3)
+            if self.enable_pitch_cmd and self._fixed_pitch is None:
+                min_req_pitch = self._compute_deep_min_pitch(self.height_commands)
+                self.pitch_commands = torch.clamp(
+                    min_req_pitch,
+                    min=self.pitch_cmd_range[0],
+                    max=self.pitch_cmd_range[1],
+                )
+            single_obs = self._compute_single_obs()
+            for h in range(self.history_len):
+                self.obs_history_buf[:, h, :] = single_obs
+
+    def set_fixed_pitch(self, pitch: float | None) -> None:
+        """評価時などに全環境の目標骨盤ピッチ角 [rad] を固定し，観測履歴を即時同期する．"""
+        if pitch is None:
+            self._fixed_pitch = None
+            return
+
+        clamped_pitch = min(self.pitch_cmd_range[1], max(self.pitch_cmd_range[0], float(pitch)))
+        self._fixed_pitch = clamped_pitch
+        if not self._eval_push_override:
+            self.enable_push = False
+
+        if self._is_env_mode:
+            self.pitch_commands.fill_(clamped_pitch)
             single_obs = self._compute_single_obs()
             for h in range(self.history_len):
                 self.obs_history_buf[:, h, :] = single_obs
@@ -1084,6 +1211,10 @@ class UnitreeG1(VecEnv):
             raw_damp = self._entity.get_dofs_damping(dofs_idx_local=self._motor_dofs)
             damp_t = torch.as_tensor(raw_damp, device=target_device, dtype=torch.float32)
             self._base_damping = (damp_t[0] if damp_t.ndim >= 2 else damp_t).reshape(-1).clone()
+        if hasattr(self._entity, "get_dofs_frictionloss"):
+            raw_fl = self._entity.get_dofs_frictionloss(dofs_idx_local=self._motor_dofs)
+            fl_t = torch.as_tensor(raw_fl, device=target_device, dtype=torch.float32)
+            self._base_frictionloss = (fl_t[0] if fl_t.ndim >= 2 else fl_t).reshape(-1).clone()
 
         mass_links = [0]
         if self._torso_idx > 0:
@@ -1097,6 +1228,23 @@ class UnitreeG1(VecEnv):
             raw_com = self._entity.get_links_COM(links_idx_local=mass_links)
             com_t = torch.as_tensor(raw_com, device=target_device, dtype=torch.float32)
             self._base_link_com = (com_t[0] if com_t.ndim >= 3 else com_t).reshape(len(mass_links), 3).clone()
+
+        # 左右エンドエフェクタ（手先リンク）の質量 DR 対象解決
+        link_name_to_idx = {link.name: idx for idx, link in enumerate(self._entity.links)}
+        wrist_links: list[int] = []
+        for candidates in (
+            ("left_wrist_yaw_link", "left_wrist_pitch_link", "left_wrist_roll_link", "left_wrist_roll_rubber_hand", "left_rubber_hand"),
+            ("right_wrist_yaw_link", "right_wrist_pitch_link", "right_wrist_roll_link", "right_wrist_roll_rubber_hand", "right_rubber_hand"),
+        ):
+            for cname in candidates:
+                if cname in link_name_to_idx:
+                    wrist_links.append(int(link_name_to_idx[cname]))
+                    break
+        self._dr_wrist_link_ids = wrist_links
+        if wrist_links and hasattr(self._entity, "get_links_mass"):
+            raw_wmass = self._entity.get_links_mass(links_idx_local=wrist_links)
+            wmass_t = torch.as_tensor(raw_wmass, device=target_device, dtype=torch.float32)
+            self._base_wrist_mass = (wmass_t[0] if wmass_t.ndim >= 2 else wmass_t).reshape(-1).clone()
 
         # 上半身（肩ロール/ヨー・肘・手首・腰）維持対象および肩ピッチスイングインデックスの事前解決
         upper_static_keys = ("shoulder_roll", "shoulder_yaw", "elbow", "wrist", "waist")
@@ -1261,6 +1409,21 @@ class UnitreeG1(VecEnv):
             else:
                 self._entity.set_dofs_damping(damp_vals[0], dofs_idx_local=self._motor_dofs)
 
+        if (
+            self.randomize_frictionloss
+            and self._base_frictionloss is not None
+            and hasattr(self._entity, "set_dofs_frictionloss")
+        ):
+            low_fl, high_fl = self.frictionloss_scale_range
+            fl_scale = low_fl + torch.rand(n, self.num_dofs, device=self.device, dtype=torch.float32) * (
+                high_fl - low_fl
+            )
+            fl_vals = torch.clamp(self._base_frictionloss.unsqueeze(0) * fl_scale, min=0.0)
+            if use_per_env:
+                self._entity.set_dofs_frictionloss(fl_vals, dofs_idx_local=self._motor_dofs, envs_idx=target_envs)
+            else:
+                self._entity.set_dofs_frictionloss(fl_vals[0], dofs_idx_local=self._motor_dofs)
+
         # 4. 骨盤・体幹の質量および CoM 変位ランダム化（Batched Links Info 有効時）
         if use_per_env and self._dr_mass_link_ids:
             n_links_dr = len(self._dr_mass_link_ids)
@@ -1293,6 +1456,29 @@ class UnitreeG1(VecEnv):
                     envs_idx=target_envs,
                 )
 
+        # 4b. 左右エンドエフェクタ（手先）の独立付加質量ランダム化（把持物・偏荷重模擬）
+        if (
+            use_per_env
+            and self.randomize_wrist_mass
+            and self._dr_wrist_link_ids
+            and self._base_wrist_mass is not None
+            and hasattr(self._entity, "set_links_mass")
+        ):
+            n_wrist_dr = len(self._dr_wrist_link_ids)
+            low_wm, high_wm = self.wrist_added_mass_range
+            delta_wm = low_wm + torch.rand(n, n_wrist_dr, device=self.device, dtype=torch.float32) * (
+                high_wm - low_wm
+            )
+            if self.wrist_mass_nominal_prob > 0.0:
+                nom_wmask = torch.rand(n, 1, device=self.device) < self.wrist_mass_nominal_prob
+                delta_wm = torch.where(nom_wmask, torch.zeros_like(delta_wm), delta_wm)
+            wmass_vals = torch.clamp(self._base_wrist_mass.unsqueeze(0) + delta_wm, min=0.05)
+            self._entity.set_links_mass(
+                wmass_vals,
+                links_idx_local=self._dr_wrist_link_ids,
+                envs_idx=target_envs,
+            )
+
         # 5. 環境別 制御遅延ステップ数 [0 .. max_delay_steps]
         if self.randomize_action_delay and self.max_delay_steps > 0:
             self._action_delay_steps[target_envs] = torch.randint(
@@ -1300,6 +1486,29 @@ class UnitreeG1(VecEnv):
             )
         else:
             self._action_delay_steps[target_envs] = 0
+
+    def _resample_external_wrench(self, env_ids: torch.Tensor) -> None:
+        """持続外力レンチ（水平押引・鉛直荷重）および次回切替タイマーを再サンプルする．"""
+        n = int(env_ids.numel())
+        if n == 0:
+            return
+        if not (self.enable_push and self.randomize_external_wrench):
+            self._ext_wrench_force[env_ids] = 0.0
+            self._ext_wrench_timer[env_ids] = 0.0
+            return
+        fx_lo, fx_hi = self.external_wrench_force_xy
+        fz_lo, fz_hi = self.external_wrench_force_z
+        f_xy = fx_lo + torch.rand(n, 2, device=self.device, dtype=torch.float32) * (fx_hi - fx_lo)
+        f_z = fz_lo + torch.rand(n, 1, device=self.device, dtype=torch.float32) * (fz_hi - fz_lo)
+        forces = torch.cat([f_xy, f_z], dim=-1)
+        if self.external_wrench_zero_prob > 0.0:
+            zero_mask = torch.rand(n, 1, device=self.device) < self.external_wrench_zero_prob
+            forces = torch.where(zero_mask, torch.zeros_like(forces), forces)
+        self._ext_wrench_force[env_ids, 0, :] = forces
+        t_lo, t_hi = self.external_wrench_interval_range
+        self._ext_wrench_timer[env_ids] = t_lo + torch.rand(n, device=self.device, dtype=torch.float32) * max(
+            0.0, t_hi - t_lo
+        )
 
     def _push_robots(self, env_ids: torch.Tensor | None = None) -> bool:
         """指定環境または全環境のベース水平並進速度へランダムなインパルス外乱を印加する．"""
@@ -1580,9 +1789,25 @@ class UnitreeG1(VecEnv):
         # 物理シミュレーションステップ（Decimation 分進行）
         for sub_idx in range(self.decimation):
             self.control_dofs_position(target_dof_pos)
+            if (
+                self.enable_push
+                and self.randomize_external_wrench
+                and self._torso_idx >= 0
+                and hasattr(self._entity, "apply_links_external_wrench")
+            ):
+                self._entity.apply_links_external_wrench(
+                    force=self._ext_wrench_force,
+                    links_idx_local=[self._torso_idx],
+                )
             if self.enable_debug_vectors and sub_idx == self.decimation - 1:
                 self._draw_eval_debug_vectors()
             self._scene.step()
+
+        if self.enable_push and self.randomize_external_wrench:
+            self._ext_wrench_timer -= self.dt
+            wrench_due_ids = torch.nonzero(self._ext_wrench_timer <= 0.0).squeeze(-1)
+            if wrench_due_ids.numel() > 0:
+                self._resample_external_wrench(wrench_due_ids)
 
         # 録画中であれば現在のポリシー周期ステップのカメラフレームをレンダリング
         self.render_camera()
@@ -1652,6 +1877,11 @@ class UnitreeG1(VecEnv):
             self.extras["cmd_height"] = self.height_commands.clone()
             self.extras["base_height_m"] = base_h_ext
             self.extras["height_err_m"] = base_h_ext - self.height_commands
+        if self.enable_pitch_cmd:
+            pelvis_pitch_ext = quat_to_rpy(self.base_quat)[:, 1]
+            self.extras["cmd_pitch"] = self.pitch_commands.clone()
+            self.extras["pelvis_pitch_rad"] = pelvis_pitch_ext.clone()
+            self.extras["pitch_err_rad"] = pelvis_pitch_ext - self.pitch_commands
         self.extras["base_lin_vel_local"] = base_lin_vel_local
         self.extras["base_ang_vel_local"] = base_ang_vel_local
         self.extras["base_rpy_deg"] = quat_to_rpy(self.base_quat) * (180.0 / math.pi)
@@ -1730,6 +1960,7 @@ class UnitreeG1(VecEnv):
 
         # エピソード開始時の環境別ドメインランダマイゼーション適用およびコマンド・上肢目標の再サンプル
         self._apply_domain_randomization(env_ids)
+        self._resample_external_wrench(env_ids)
         self._resample_commands(env_ids)
 
         # 初期スポーン位置の設定（MJCF 既定値 0.793 m に自動追従．地形指定時はタイルもランダム化）
@@ -1862,7 +2093,7 @@ class UnitreeG1(VecEnv):
             self.obs_history_buf[env_ids, h, :] = single_obs[env_ids]
 
     def _resample_height_and_arm_targets(self, env_ids: torch.Tensor) -> None:
-        """目標ベース高さコマンドおよび上肢ポーズランダマイザ目標角を更新する．"""
+        """目標ベース高さコマンド・骨盤ピッチコマンドおよび上肢ポーズランダマイザ目標角を更新する．"""
         n = len(env_ids)
         if self.enable_height_cmd:
             if self._fixed_height is not None:
@@ -1873,12 +2104,55 @@ class UnitreeG1(VecEnv):
                 progress = min(1.0, max(0.0, float(self.common_step_counter) / float(self.height_curriculum_iters * 24)))
                 curr_frac = self.height_curriculum_start + (1.0 - self.height_curriculum_start) * progress
                 curr_min_h = max_h - span * curr_frac
-                sampled_h = curr_min_h + torch.rand(n, device=self.device, dtype=torch.float32) * (max_h - curr_min_h)
-                nom_mask = torch.rand(n, device=self.device) < self.height_nominal_prob
-                self.height_commands[env_ids] = torch.where(
-                    nom_mask,
-                    torch.full_like(sampled_h, self.nominal_base_height),
-                    sampled_h,
+                if curr_min_h < self.walk_min_height - 1e-4 and self.deep_crouch_prob > 0.0:
+                    u_h = torch.rand(n, device=self.device)
+                    nom_mask = u_h < self.height_nominal_prob
+                    deep_mask = (u_h >= self.height_nominal_prob) & (
+                        u_h < self.height_nominal_prob + self.deep_crouch_prob
+                    )
+                    h_deep = curr_min_h + torch.rand(n, device=self.device, dtype=torch.float32) * max(
+                        0.0, self.walk_min_height - curr_min_h
+                    )
+                    walk_lo = min(max_h, self.walk_min_height)
+                    h_walk = walk_lo + torch.rand(n, device=self.device, dtype=torch.float32) * max(
+                        0.0, max_h - walk_lo
+                    )
+                    sampled_h = torch.where(deep_mask, h_deep, h_walk)
+                    self.height_commands[env_ids] = torch.where(
+                        nom_mask,
+                        torch.full_like(sampled_h, self.nominal_base_height),
+                        sampled_h,
+                    )
+                else:
+                    sampled_h = curr_min_h + torch.rand(n, device=self.device, dtype=torch.float32) * (
+                        max_h - curr_min_h
+                    )
+                    nom_mask = torch.rand(n, device=self.device) < self.height_nominal_prob
+                    self.height_commands[env_ids] = torch.where(
+                        nom_mask,
+                        torch.full_like(sampled_h, self.nominal_base_height),
+                        sampled_h,
+                    )
+
+        if self.enable_pitch_cmd:
+            if self._fixed_pitch is not None:
+                self.pitch_commands[env_ids] = float(self._fixed_pitch)
+            else:
+                min_p, max_p = self.pitch_cmd_range
+                prog_p = min(1.0, max(0.0, float(self.common_step_counter) / float(self.pitch_curriculum_iters * 24)))
+                curr_p_frac = self.pitch_curriculum_start + (1.0 - self.pitch_curriculum_start) * prog_p
+                curr_min_p = min_p * curr_p_frac
+                curr_max_p = max_p * curr_p_frac
+                p_sampled = curr_min_p + torch.rand(n, device=self.device, dtype=torch.float32) * max(
+                    0.0, curr_max_p - curr_min_p
+                )
+                nom_p_mask = torch.rand(n, device=self.device) < self.pitch_nominal_prob
+                p_sampled = torch.where(nom_p_mask, torch.zeros_like(p_sampled), p_sampled)
+                min_req_pitch = self._compute_deep_min_pitch(self.height_commands[env_ids])
+                self.pitch_commands[env_ids] = torch.clamp(
+                    torch.maximum(p_sampled, min_req_pitch),
+                    min=min_p,
+                    max=max_p,
                 )
 
         if self._arm_idx_tensor is None or self._arm_idx_tensor.numel() == 0:
@@ -1890,7 +2164,15 @@ class UnitreeG1(VecEnv):
         elif self.randomize_upper_arms and self.enable_push:
             progress_arm = min(1.0, max(0.0, float(self.common_step_counter) / float(self.arm_curriculum_iters * 24)))
             arm_scale = self.arm_curriculum_start + (self.arm_curriculum_end - self.arm_curriculum_start) * progress_arm
-            eff_scale = arm_scale * self.arm_pose_scale
+            if self._upper_pose_scale is not None and self._upper_pose_scale.numel() == self._arm_idx_tensor.numel():
+                eff_scale = torch.clamp(self._upper_pose_scale * arm_scale, min=0.0, max=1.0)
+            else:
+                eff_scale = torch.full(
+                    (self._arm_idx_tensor.numel(),),
+                    max(0.0, min(1.0, arm_scale * self.arm_pose_scale)),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
             if self._dof_lower_limits is not None and self._dof_upper_limits is not None:
                 low_arm = self._dof_lower_limits[self._arm_idx_tensor]
                 high_arm = self._dof_upper_limits[self._arm_idx_tensor]
@@ -1907,16 +2189,26 @@ class UnitreeG1(VecEnv):
             self.upper_arm_targets[env_ids] = default_arms.unsqueeze(0)
 
     def _resample_commands(self, env_ids: torch.Tensor) -> None:
-        """速度目標コマンド (vx, vy, wz)，目標高さ，上肢ランダム目標を更新する．"""
+        """速度目標コマンド (vx, vy, wz)，目標高さ，骨盤ピッチ，上肢ランダム目標を更新する．"""
         if len(env_ids) == 0:
             return
 
         self._resample_height_and_arm_targets(env_ids)
 
         if self._fixed_command is not None:
-            self.commands[env_ids, :] = self._fixed_command.unsqueeze(0)
-            cmd_norm = float(torch.norm(self._fixed_command).item())
-            self.is_standing[env_ids] = cmd_norm < 1e-3
+            cmd_expanded = self._fixed_command.unsqueeze(0).expand(len(env_ids), -1).clone()
+            is_stand_fixed = torch.full(
+                (len(env_ids),),
+                float(torch.norm(self._fixed_command).item()) < 1e-3,
+                device=self.device,
+                dtype=torch.bool,
+            )
+            if self.enable_height_cmd:
+                deep_stand = self.height_commands[env_ids] < (self.walk_min_height - 1e-4)
+                cmd_expanded = torch.where(deep_stand.unsqueeze(-1), torch.zeros_like(cmd_expanded), cmd_expanded)
+                is_stand_fixed = is_stand_fixed | deep_stand
+            self.commands[env_ids, :] = cmd_expanded
+            self.is_standing[env_ids] = is_stand_fixed
             return
 
         n = len(env_ids)
@@ -1984,9 +2276,14 @@ class UnitreeG1(VecEnv):
         vy = torch.where(omni_mask, vy_omni, vy)
         wz = torch.where(omni_mask, wz_omni, wz)
 
-        # 静止マスクまたは全成分ゼロの場合は完全静止コマンドに設定
+        # 静止マスク・深しゃがみ域（< walk_min_height）・全成分ゼロの場合は完全静止コマンドに設定
         cmd_norm = torch.sqrt(vx**2 + vy**2 + wz**2)
-        is_stand_cmd = stand_mask | (cmd_norm < 1e-3)
+        deep_stand_mask = (
+            self.height_commands[env_ids] < (self.walk_min_height - 1e-4)
+            if self.enable_height_cmd
+            else torch.zeros(n, device=self.device, dtype=torch.bool)
+        )
+        is_stand_cmd = stand_mask | deep_stand_mask | (cmd_norm < 1e-3)
 
         vx = torch.where(is_stand_cmd, torch.zeros_like(vx), vx)
         vy = torch.where(is_stand_cmd, torch.zeros_like(vy), vy)
@@ -1998,7 +2295,7 @@ class UnitreeG1(VecEnv):
         self.is_standing[env_ids] = is_stand_cmd
 
     def _compute_single_obs(self) -> torch.Tensor:
-        """現在の 1 フレーム分の観測テンソル（(13|14|16|17) + 3 * num_actions 次元）を計算する．"""
+        """現在の 1 フレーム分の観測テンソル（(13..18) + 3 * num_actions 次元）を計算する．"""
         base_lin_vel_local = quat_rotate_inverse(self.base_quat, self.base_lin_vel)
         base_ang_vel_local = quat_rotate_inverse(self.base_quat, self.base_ang_vel)
         projected_gravity = get_gravity_orientation(self.base_quat)
@@ -2052,6 +2349,8 @@ class UnitreeG1(VecEnv):
         ]
         if self.enable_height_cmd:
             obs_parts.append((self.height_commands - self.nominal_base_height).unsqueeze(-1))
+        if self.enable_pitch_cmd:
+            obs_parts.append(self.pitch_commands.unsqueeze(-1))
         obs_parts.extend(
             [
                 projected_gravity,
@@ -2169,15 +2468,36 @@ class UnitreeG1(VecEnv):
             + self._pose_std_running.unsqueeze(0) * running_mask.unsqueeze(1)
         )
         pose_std_act = pose_std[:, act_idx]
-        if self.enable_height_cmd and self._squat_relax_act_mask is not None and bool(self._squat_relax_act_mask.any()):
-            squat_mask = (
-                self.height_commands < (self.nominal_base_height - self.squat_pose_std_threshold)
-            ).unsqueeze(1) & self._squat_relax_act_mask.unsqueeze(0)
-            pose_std_act = torch.where(
-                squat_mask,
-                torch.clamp(pose_std_act, min=self.squat_pose_std_min),
-                pose_std_act,
-            )
+        is_squat_env = (
+            self.height_commands < (self.nominal_base_height - self.squat_pose_std_threshold)
+            if self.enable_height_cmd
+            else torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        )
+        is_pitch_env = (
+            torch.abs(self.pitch_commands) > self.pitch_pose_std_threshold
+            if self.enable_pitch_cmd
+            else torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        )
+        is_posture_relaxed = is_squat_env | is_pitch_env
+        if self.enable_height_cmd or self.enable_pitch_cmd:
+            if self._squat_relax_act_mask is not None and bool(self._squat_relax_act_mask.any()):
+                relax_sag = is_posture_relaxed.unsqueeze(1) & self._squat_relax_act_mask.unsqueeze(0)
+                pose_std_act = torch.where(
+                    relax_sag,
+                    torch.clamp(pose_std_act, min=self.squat_pose_std_min),
+                    pose_std_act,
+                )
+            if (
+                self.squat_hip_align_std_min > 0.0
+                and self._squat_hip_align_act_mask is not None
+                and bool(self._squat_hip_align_act_mask.any())
+            ):
+                relax_align = is_posture_relaxed.unsqueeze(1) & self._squat_hip_align_act_mask.unsqueeze(0)
+                pose_std_act = torch.where(
+                    relax_align,
+                    torch.clamp(pose_std_act, min=self.squat_hip_align_std_min),
+                    pose_std_act,
+                )
         r_pose = torch.exp(-torch.mean(torch.square(dof_err_act) / torch.square(pose_std_act), dim=1))
 
         # 3. 二足歩容タイミング整合（foot_gait: 周期 0.6s, duty 0.56）
@@ -2195,25 +2515,46 @@ class UnitreeG1(VecEnv):
         is_fallen = (self.fall_down_buf | self.excess_tilt_buf).float()
         r_alive = 1.0 - is_fallen
 
-        # 5. torso_link 直接姿勢・角速度ペナルティ（上半身傾斜・揺動の根本抑止）+ pelvis 補助垂直維持
-        torso_proj_g = get_gravity_orientation(self.torso_quat)
-        p_body_orientation = torch.sum(torch.square(torso_proj_g[:, :2]), dim=1)
-        pelvis_proj_g = get_gravity_orientation(self.base_quat)
-        p_pelvis_orientation = torch.sum(torch.square(pelvis_proj_g[:, :2]), dim=1)
-        p_body_ang_vel = torch.sum(torch.square(self.torso_ang_vel[:, :2]), dim=1)
+        # 5. 基準姿勢・角速度ペナルティ（orientation_reference="pelvis"時は骨盤基準＋目標ピッチ追従）
+        if self.orientation_reference == "pelvis":
+            pelvis_rpy = quat_to_rpy(self.base_quat)
+            target_pitch = (
+                self.pitch_commands
+                if self.enable_pitch_cmd
+                else torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+            )
+            pitch_err = pelvis_rpy[:, 1] - target_pitch
+            p_body_orientation = torch.square(pelvis_rpy[:, 0]) + torch.square(pitch_err)
+            p_pelvis_orientation = p_body_orientation
+            p_body_ang_vel = torch.sum(torch.square(base_ang_vel_local[:, :2]), dim=1)
+            r_track_pelvis_pitch = (
+                torch.exp(-torch.square(pitch_err) / (0.08**2))
+                if self.enable_pitch_cmd
+                else torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+            )
+        else:
+            torso_proj_g = get_gravity_orientation(self.torso_quat)
+            p_body_orientation = torch.sum(torch.square(torso_proj_g[:, :2]), dim=1)
+            pelvis_proj_g = get_gravity_orientation(self.base_quat)
+            p_pelvis_orientation = torch.sum(torch.square(pelvis_proj_g[:, :2]), dim=1)
+            p_body_ang_vel = torch.sum(torch.square(self.torso_ang_vel[:, :2]), dim=1)
+            r_track_pelvis_pitch = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
 
         # 6. 静止時関節偏差ペナルティ（stand_still）および上半身維持・トルク飽和抑止
-        #    しゃがみ指令有効かつしゃがみ姿勢要求時は矢状面脚関節（hip_pitch/knee/ankle_pitch）の位置偏差罰を外し，
-        #    非矢状関節の姿勢維持と脚関節角速度抑制のみを課す．
-        if (
-            self.enable_height_cmd
-            and self._squat_relax_act_mask is not None
-            and bool(self._squat_relax_act_mask.any())
+        #    しゃがみ／前傾時は矢状 3 軸および（設定時は）hip_roll/hip_yaw の位置偏差罰を外し，
+        #    足首ロール維持と脚関節角速度抑制のみを課す．
+        if (self.enable_height_cmd or self.enable_pitch_cmd) and (
+            (self._squat_relax_act_mask is not None and bool(self._squat_relax_act_mask.any()))
+            or (self.squat_hip_align_std_min > 0.0 and self._squat_hip_align_act_mask is not None)
         ):
-            is_squat_stand = (
-                self.height_commands < (self.nominal_base_height - self.squat_pose_std_threshold)
-            ).unsqueeze(1)
-            stand_pos_weight = (~(is_squat_stand & self._squat_relax_act_mask.unsqueeze(0))).float()
+            stand_relax_mask = (
+                self._squat_relax_act_mask.clone()
+                if self._squat_relax_act_mask is not None
+                else torch.zeros(self.num_actions, device=self.device, dtype=torch.bool)
+            )
+            if self.squat_hip_align_std_min > 0.0 and self._squat_hip_align_act_mask is not None:
+                stand_relax_mask = stand_relax_mask | self._squat_hip_align_act_mask
+            stand_pos_weight = (~(is_posture_relaxed.unsqueeze(1) & stand_relax_mask.unsqueeze(0))).float()
             p_stand_still = (
                 torch.sum(
                     stand_pos_weight * torch.square(dof_err_act) + 0.05 * torch.square(self.dof_vel[:, act_idx]),
@@ -2287,16 +2628,41 @@ class UnitreeG1(VecEnv):
         else:
             p_joint_pos_limits = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
 
-        feet_diff_local = quat_rotate_inverse(self.base_quat, self.feet_pos[:, 0, :] - self.feet_pos[:, 1, :])
-        lat_dist = torch.abs(feet_diff_local[:, 1])
-        dist_under = torch.clamp(self.min_feet_distance - lat_dist, min=0.0)
-        p_feet_distance = torch.square(lat_dist - self.nominal_feet_distance) + 0.5 * torch.square(dist_under)
+        if self.enable_height_cmd:
+            toe_off = torch.tensor([0.11, 0.0, 0.0], device=self.device, dtype=torch.float32).unsqueeze(0).expand(
+                self.num_envs, -1
+            )
+            heel_off = torch.tensor([-0.045, 0.0, 0.0], device=self.device, dtype=torch.float32).unsqueeze(0).expand(
+                self.num_envs, -1
+            )
+            l_toe_w = self.feet_pos[:, 0, :] + quat_rotate(self.feet_quat[:, 0, :], toe_off)
+            r_toe_w = self.feet_pos[:, 1, :] + quat_rotate(self.feet_quat[:, 1, :], toe_off)
+            l_heel_w = self.feet_pos[:, 0, :] + quat_rotate(self.feet_quat[:, 0, :], heel_off)
+            r_heel_w = self.feet_pos[:, 1, :] + quat_rotate(self.feet_quat[:, 1, :], heel_off)
+            ankle_y = quat_rotate_inverse(self.base_quat, self.feet_pos[:, 0, :] - self.feet_pos[:, 1, :])[:, 1]
+            toe_y = quat_rotate_inverse(self.base_quat, l_toe_w - r_toe_w)[:, 1]
+            heel_y = quat_rotate_inverse(self.base_quat, l_heel_w - r_heel_w)[:, 1]
+            min_lat = torch.minimum(ankle_y, torch.minimum(toe_y, heel_y))
+            dist_under = torch.clamp(self.min_feet_distance - min_lat, min=0.0)
+            p_feet_distance = (
+                torch.square(ankle_y - self.nominal_feet_distance)
+                + 0.5 * torch.square(toe_y - self.nominal_feet_distance)
+                + 0.5 * torch.square(heel_y - self.nominal_feet_distance)
+                + 4.0 * torch.square(dist_under)
+                + 1.0 * dist_under
+            )
+        else:
+            feet_diff_local = quat_rotate_inverse(self.base_quat, self.feet_pos[:, 0, :] - self.feet_pos[:, 1, :])
+            lat_dist = torch.abs(feet_diff_local[:, 1])
+            dist_under = torch.clamp(self.min_feet_distance - lat_dist, min=0.0)
+            p_feet_distance = torch.square(lat_dist - self.nominal_feet_distance) + 0.5 * torch.square(dist_under)
 
         # 全報酬項目に dt (0.02s) を乗算し，エピソード累積価値関数スケールを適切化
         step_reward = (
             float(w.get("track_linear_velocity", 1.5)) * r_track_lin
             + float(w.get("track_angular_velocity", 1.5)) * r_track_ang
             + float(w.get("track_base_height", 0.0)) * r_track_base_height
+            + float(w.get("track_pelvis_pitch", 0.0)) * r_track_pelvis_pitch
             + float(w.get("pose", 1.0)) * r_pose
             + float(w.get("foot_gait", 0.5)) * r_foot_gait
             + float(w.get("alive", 0.1)) * r_alive
@@ -2325,19 +2691,26 @@ class UnitreeG1(VecEnv):
         min_height = float(self.term_cfg.get("min_base_height", 0.52))
         max_roll = float(self.term_cfg.get("max_roll", 0.70))
         max_pitch = float(self.term_cfg.get("max_pitch", 0.70))
+        abs_max_pitch = float(self.term_cfg.get("abs_max_pitch", 1.22))
 
         terrain_z = self._terrain.get_heights(self.base_pos[:, :2]) if self._terrain is not None else 0.0
         base_h = self.base_pos[:, 2] - terrain_z
         fall_down = base_h < min_height
 
         pelvis_rpy = quat_to_rpy(self.base_quat)
-        torso_rpy = quat_to_rpy(self.torso_quat)
+        target_pitch = (
+            self.pitch_commands
+            if self.enable_pitch_cmd
+            else torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        )
         excess_tilt = (
             (torch.abs(pelvis_rpy[:, 0]) > max_roll)
-            | (torch.abs(pelvis_rpy[:, 1]) > max_pitch)
-            | (torch.abs(torso_rpy[:, 0]) > max_roll)
-            | (torch.abs(torso_rpy[:, 1]) > max_pitch)
+            | (torch.abs(pelvis_rpy[:, 1] - target_pitch) > max_pitch)
+            | (torch.abs(pelvis_rpy[:, 1]) > abs_max_pitch)
         )
+        if self.check_torso_tilt:
+            torso_rpy = quat_to_rpy(self.torso_quat)
+            excess_tilt = excess_tilt | (torch.abs(torso_rpy[:, 0]) > max_roll) | (torch.abs(torso_rpy[:, 1]) > max_pitch)
 
         self.fall_down_buf = fall_down
         self.excess_tilt_buf = excess_tilt

@@ -1,6 +1,7 @@
 # Unitree G1 しゃがみ歩行強化学習環境設定（g1_23dof / g1_29dof 共用：下半身 12 関節制御＋目標ベース高さ指令）
 env_name: "g1_walk_crouch"
 control_scope: "lower_body"
+orientation_reference: "pelvis"
 num_envs: 4096
 env_spacing: [2.5, 2.5]
 episode_length_s: 20.0
@@ -35,17 +36,30 @@ commands:
   omni_prob: 0.12
   resampling_time_s: 8.0
 
-# 目標ベース高さコマンド設定（しゃがみ・立位連続遷移カリキュラム）
+# 目標ベース高さコマンド設定（しゃがみ・立位連続遷移＋前傾深しゃがみ 0.32 m）
 height_commands:
   enabled: true
-  base_height: [0.55, 0.78]
-  nominal_prob: 0.25
+  base_height: [0.32, 0.78]
+  walk_min_height: 0.55
+  deep_crouch_prob: 0.20
+  nominal_prob: 0.20
   curriculum_start: 0.3
   curriculum_iters: 3000
   vel_weight_min_scale: 0.5
   vel_sigma_max_scale: 2.0
   squat_pose_std_threshold: 0.02
-  squat_pose_std_min: 1.0
+  squat_pose_std_min: 1.8
+  squat_hip_align_std_min: 0.50
+
+# 目標骨盤ピッチコマンド設定（g1_23dof / g1_29dof 共通胴体前後傾制御）
+pitch_commands:
+  enabled: true
+  pelvis_pitch: [-0.25, 0.61]
+  deep_min_pitch: 0.55
+  nominal_prob: 0.25
+  curriculum_start: 0.3
+  curriculum_iters: 3000
+  pitch_pose_std_threshold: 0.03
 
 # 二足歩容・基準姿勢パラメータ（Unitree G1 仕様準拠）
 gait:
@@ -57,8 +71,8 @@ gait:
   running_threshold: 1.5
   swing_height: 0.10
   nominal_base_height: 0.78
-  nominal_feet_distance: 0.233
-  feet_distance_range: [0.17, 0.30]
+  nominal_feet_distance: 0.24
+  feet_distance_range: [0.18, 0.30]
   arm_swing_amp: 0.25
 
 # 観測構成設定（Asymmetric Actor-Critic: Actor から実機未取得の線形速度を除外）
@@ -81,13 +95,23 @@ domain_rand:
   kp_range: [0.85, 1.15]
   kd_range: [0.80, 1.25]
   randomize_base_mass: true
-  added_mass_range: [-1.0, 3.0]
+  added_mass_range: [-1.0, 5.0]
   randomize_com_displacement: true
-  com_displacement_range: [-0.03, 0.03]
+  com_displacement_range: [-0.05, 0.05]
+  randomize_wrist_mass: true
+  wrist_added_mass_range: [0.0, 2.0]
+  wrist_mass_nominal_prob: 0.25
+  randomize_external_wrench: true
+  external_wrench_interval_range: [4.0, 8.0]
+  external_wrench_zero_prob: 0.35
+  external_wrench_force_xy: [-15.0, 15.0]
+  external_wrench_force_z: [-25.0, 5.0]
   randomize_armature: true
   armature_scale_range: [0.7, 1.5]
   randomize_damping: true
   damping_scale_range: [0.7, 1.5]
+  randomize_frictionloss: true
+  frictionloss_scale_range: [0.5, 3.0]
   randomize_action_delay: true
   max_delay_steps: 1
   push_robots: true
@@ -104,6 +128,7 @@ domain_rand:
   dof_pos_noise: 0.015
   dof_vel_noise: 0.40
   randomize_upper_arms: true
+  waist_pose_scale: 0.85
   arm_pose_scale: 0.7
   arm_nominal_prob: 0.25
   arm_curriculum_start: 0.3
@@ -121,6 +146,7 @@ rewards:
   track_linear_velocity: 1.5
   track_angular_velocity: 1.5
   track_base_height: 2.0
+  track_pelvis_pitch: 1.5
   pose: 1.0
   foot_gait: 0.5
   alive: 0.1
@@ -139,7 +165,7 @@ rewards:
   joint_pos_limits: -10.0
   joint_torques_l2: -1.0e-5
   base_height_l2: -10.0
-  feet_distance: -0.5
+  feet_distance: -3.0
   termination_penalty: -200.0
   max_contact_force: 450.0
   body_weight_n: 343.0
@@ -180,8 +206,10 @@ rewards:
     wrist_pitch: 0.08
     wrist_yaw: 0.08
 
-# 終了条件設定
+# 終了条件設定（前傾深しゃがみ下限 0.32 m および上半身独立動作許容のため骨盤基準判定）
 termination:
-  min_base_height: 0.40
+  check_torso_tilt: false
+  min_base_height: 0.20
   max_roll: 0.75
   max_pitch: 0.75
+  abs_max_pitch: 1.22

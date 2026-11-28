@@ -157,7 +157,7 @@ def _run_teleop_glfw(
     window = glfw.create_window(
         width,
         height,
-        f"Unitree G1 ({robot_model}) Sim2Sim Teleop (P: Start/Pause, X: E-Stop)",
+        f"Unitree G1 ({robot_model}) Sim2Sim Teleop (P: Start/Pause, U/J/I: Height, T/G/Y: Pitch, X: E-Stop)",
         None,
         None,
     )
@@ -195,6 +195,8 @@ def _run_teleop_glfw(
         "f": glfw.KEY_F,
         "u": glfw.KEY_U,
         "j": glfw.KEY_J,
+        "t": glfw.KEY_T,
+        "g": glfw.KEY_G,
     }
 
     def on_key(_win: Any, key: int, _scancode: int, action: int, _mods: int) -> None:
@@ -204,6 +206,8 @@ def _run_teleop_glfw(
             teleop.toggle_policy()
         elif key == glfw.KEY_I:
             teleop.reset_height()
+        elif key == glfw.KEY_Y:
+            teleop.reset_pitch()
         elif key == glfw.KEY_X:
             teleop.trigger_emergency_stop()
         elif key in (glfw.KEY_7, glfw.KEY_8, glfw.KEY_9, glfw.KEY_KP_7, glfw.KEY_KP_8, glfw.KEY_KP_9):
@@ -263,7 +267,9 @@ def _run_teleop_glfw(
     height_hist: list[float] = []
     target_height_hist: list[float] = []
     fall_count = 0
-    min_safe_h = 0.38 if controller.enable_height_cmd else 0.50
+    term_cfg = controller.env_cfg.get("termination", {})
+    default_z_thresh = 0.38 if controller.enable_height_cmd else 0.50
+    min_safe_h = float(term_cfg.get("min_base_height", default_z_thresh))
     current_cmd = np.zeros(3, dtype=np.float64)
     start_wall = time.perf_counter()
 
@@ -280,16 +286,32 @@ def _run_teleop_glfw(
             held = {name for name, kcode in poll_keymap.items() if glfw.get_key(window, kcode) == glfw.PRESS}
             current_cmd = teleop.update(held, control_dt)
             current_height = teleop.target_height
+            target_p = float(teleop.target_pitch) if controller.enable_pitch_cmd else 0.0
 
             if teleop.policy_active:
-                controller.push_next_observation(mj_data, current_cmd, target_height=current_height)
-                controller.infer_action(policy, device, current_cmd, control_dt, target_height=current_height)
+                controller.push_next_observation(
+                    mj_data,
+                    current_cmd,
+                    target_height=current_height,
+                    target_pitch=target_p,
+                )
+                controller.infer_action(
+                    policy,
+                    device,
+                    current_cmd,
+                    control_dt,
+                    target_height=current_height,
+                    target_pitch=target_p,
+                )
             else:
                 controller.target_dof_pos[:] = controller.default_dof_pos
                 controller.last_actions.fill(0.0)
                 controller.gait_phase = 0.0
                 controller.push_next_observation(
-                    mj_data, np.zeros(3, dtype=np.float64), target_height=current_height
+                    mj_data,
+                    np.zeros(3, dtype=np.float64),
+                    target_height=current_height,
+                    target_pitch=target_p,
                 )
 
             # ポリシー未起動・一時停止中も吊り下げバネ＋PD姿勢保持で物理時間を常時進行
@@ -307,7 +329,13 @@ def _run_teleop_glfw(
                 height_hist.append(float(base_pos[2]))
                 if current_height is not None:
                     target_height_hist.append(float(current_height))
-                if float(base_pos[2]) < min_safe_h or abs(float(rpy_deg[0])) > 40.0 or abs(float(rpy_deg[1])) > 40.0:
+                rel_pitch_deg = abs(float(rpy_deg[1]) - math.degrees(target_p))
+                if (
+                    float(base_pos[2]) < min_safe_h
+                    or abs(float(rpy_deg[0])) > 40.0
+                    or rel_pitch_deg > 40.0
+                    or abs(float(rpy_deg[1])) > 70.0
+                ):
                     fall_count += 1
                 policy_steps += 1
 
@@ -320,6 +348,13 @@ def _run_teleop_glfw(
             status_str = "RUNNING" if teleop.policy_active else "PAUSED (Press P to Start)"
             hang_str = f"ON (len={band.length:.2f} m)" if band.enable else "OFF"
             tgt_h_val = float(current_height if current_height is not None else controller.nominal_base_height)
+            deep_tag = " [DEEP CROUCH: VEL LOCKED]" if tgt_h_val < (teleop.walk_min_height - 1e-4) else ""
+            meas_rpy_deg = quat_to_rpy_np(base_quat) * (180.0 / math.pi)
+            pitch_str = (
+                f"{target_p:+.2f} rad ({math.degrees(target_p):+.1f} deg) / {meas_rpy_deg[1]:+.1f} deg"
+                if controller.enable_pitch_cmd
+                else f"-- / {meas_rpy_deg[1]:+.1f} deg"
+            )
             left_col = (
                 "Model / Policy\n"
                 "Hang (9) / SimTime\n"
@@ -327,6 +362,7 @@ def _run_teleop_glfw(
                 "Speed [fwd/bwd/lat/yaw]\n"
                 "Meas [vx, vy, wz]\n"
                 "Target / Meas Height\n"
+                "Target / Meas Pitch (T/G/Y)\n"
                 "Crouch Keys"
             )
             right_col = (
@@ -335,8 +371,9 @@ def _run_teleop_glfw(
                 f"[{current_cmd[0]:+.2f}, {current_cmd[1]:+.2f}, {current_cmd[2]:+.2f}]\n"
                 f"[{teleop.fwd_speed:.2f} / {teleop.bwd_speed:.2f} / {teleop.lat_speed:.2f} / {teleop.yaw_speed:.2f}]\n"
                 f"[{local_lin_vel[0]:+.2f}, {local_lin_vel[1]:+.2f}, {local_ang_vel[2]:+.2f}]\n"
-                f"{tgt_h_val:.3f} m / {float(base_pos[2]):.3f} m\n"
-                "U: Up | J: Down | I: Init Pose"
+                f"{tgt_h_val:.3f} m / {float(base_pos[2]):.3f} m{deep_tag}\n"
+                f"{pitch_str}\n"
+                "U/J/I: Height | T/G/Y: Pitch"
             )
             mujoco.mjr_overlay(
                 mujoco.mjtFont.mjFONT_NORMAL,
@@ -415,6 +452,7 @@ def main() -> int:
     parser.add_argument("--train_cfg", type=str, default=None, help="学習設定 YAML パス")
     parser.add_argument("--command", nargs=3, type=float, default=[0.6, 0.0, 0.0], help="固定速度コマンド [vx, vy, wz]（既定: 0.6 0.0 0.0）")
     parser.add_argument("--height", type=float, default=None, help="目標ベース高さ [m]（walk_crouch 用．省略時は nominal_base_height）")
+    parser.add_argument("--pitch", type=float, default=None, help="固定目標骨盤ピッチ角 [rad]（pitch_commands.enabled 時用）")
     parser.add_argument("--height_rate", type=float, default=0.15, help="テレオペ時の目標高さ変化速度 [m/s]（既定: 0.15）")
     parser.add_argument("--duration", type=float, default=None, help="実行時間 [s]（非 teleop 既定 10.0，teleop 既定 0.0=無制限）")
     parser.add_argument("--sim_dt", type=float, default=0.002, help="MuJoCo 物理刻み幅 [s]（既定: 0.002）")
@@ -487,7 +525,18 @@ def main() -> int:
     fixed_cmd = np.asarray(args.command, dtype=np.float64)
     init_cmd = np.zeros(3, dtype=np.float64) if args.teleop else fixed_cmd
     target_height = controller.nominal_base_height if args.height is None else float(args.height)
-    controller.reset_state(mj_model, mj_data, init_cmd, target_height=target_height)
+    if controller.enable_height_cmd and target_height < (controller.walk_min_height - 1e-4):
+        fixed_cmd = np.zeros(3, dtype=np.float64)
+        init_cmd = np.zeros(3, dtype=np.float64)
+    if args.pitch is not None:
+        target_pitch = float(np.clip(float(args.pitch), controller.pitch_range[0], controller.pitch_range[1]))
+    elif controller.enable_pitch_cmd:
+        target_pitch = float(
+            np.clip(controller.compute_deep_min_pitch(target_height), controller.pitch_range[0], controller.pitch_range[1])
+        )
+    else:
+        target_pitch = 0.0
+    controller.reset_state(mj_model, mj_data, init_cmd, target_height=target_height, target_pitch=target_pitch)
 
     if args.teleop:
         steps, cmd_h, meas_h, rpy_h, h_h, tgt_h_h, falls, aborted = _run_teleop_glfw(
@@ -553,7 +602,9 @@ def main() -> int:
     height_hist: list[float] = []
     target_height_hist: list[float] = []
     fall_count = 0
-    min_safe_h = 0.38 if controller.enable_height_cmd else 0.50
+    term_cfg = controller.env_cfg.get("termination", {})
+    default_z_thresh = 0.38 if controller.enable_height_cmd else 0.50
+    min_safe_h = float(term_cfg.get("min_base_height", default_z_thresh))
 
     try:
         for _step_idx in range(max_steps):
@@ -561,12 +612,24 @@ def main() -> int:
                 break
 
             step_start = time.perf_counter()
-            controller.infer_action(policy, device, fixed_cmd, control_dt, target_height=target_height)
+            controller.infer_action(
+                policy,
+                device,
+                fixed_cmd,
+                control_dt,
+                target_height=target_height,
+                target_pitch=target_pitch,
+            )
             for _ in range(decimation):
                 controller.apply_pd_control(mj_data)
                 mujoco.mj_step(mj_model, mj_data)
 
-            controller.push_next_observation(mj_data, fixed_cmd, target_height=target_height)
+            controller.push_next_observation(
+                mj_data,
+                fixed_cmd,
+                target_height=target_height,
+                target_pitch=target_pitch,
+            )
             base_pos, base_quat, local_lin_vel, local_ang_vel = controller.read_base_state(mj_data)
             rpy_deg = quat_to_rpy_np(base_quat) * (180.0 / math.pi)
 
@@ -576,7 +639,13 @@ def main() -> int:
             height_hist.append(float(base_pos[2]))
             if controller.enable_height_cmd:
                 target_height_hist.append(target_height)
-            if float(base_pos[2]) < min_safe_h or abs(float(rpy_deg[0])) > 40.0 or abs(float(rpy_deg[1])) > 40.0:
+            rel_pitch_deg = abs(float(rpy_deg[1]) - math.degrees(target_pitch))
+            if (
+                float(base_pos[2]) < min_safe_h
+                or abs(float(rpy_deg[0])) > 40.0
+                or rel_pitch_deg > 40.0
+                or abs(float(rpy_deg[1])) > 70.0
+            ):
                 fall_count += 1
 
             if viewer is not None:

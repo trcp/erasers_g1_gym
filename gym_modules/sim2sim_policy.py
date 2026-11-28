@@ -196,10 +196,18 @@ class G1Sim2SimController:
         self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
         height_cfg = self.env_cfg.get("height_commands", {})
         self.enable_height_cmd = bool(height_cfg.get("enabled", False))
+        pitch_cfg = self.env_cfg.get("pitch_commands", {})
+        self.enable_pitch_cmd = bool(pitch_cfg.get("enabled", False))
         gait_cfg = self.env_cfg.get("gait", {})
         self.nominal_base_height = float(gait_cfg.get("nominal_base_height", 0.78))
         h_range = height_cfg.get("base_height", [0.55, 0.78])
         self.height_range = (float(h_range[0]), float(h_range[1]))
+        self.walk_min_height = float(height_cfg.get("walk_min_height", self.height_range[0]))
+        self.target_height = self.nominal_base_height
+        p_range = pitch_cfg.get("pelvis_pitch", [-0.25, 0.61])
+        self.pitch_range: tuple[float, float] = (float(p_range[0]), float(p_range[1]))
+        self.deep_min_pitch = float(pitch_cfg.get("deep_min_pitch", 0.55))
+        self.target_pitch = 0.0
 
         self.single_obs_dim = 0
         self.num_obs = 0
@@ -260,15 +268,25 @@ class G1Sim2SimController:
         self.gait_phase = 0.0
 
     def _recompute_obs_dims(self) -> None:
-        """現在の制御対象・高さ指令・線形速度設定に応じて観測次元と履歴バッファを再構築する．"""
-        cmd_dim = 4 if self.enable_height_cmd else 3
+        """現在の制御対象・高さ/ピッチ指令・線形速度設定に応じて観測次元と履歴バッファを再構築する．"""
+        cmd_dim = 3 + (1 if self.enable_height_cmd else 0) + (1 if self.enable_pitch_cmd else 0)
         lv_dim = 3 if self.include_actor_lin_vel else 0
         self.single_obs_dim = cmd_dim + 6 + lv_dim + 3 * self.num_actions + 4
         self.num_obs = self.single_obs_dim * self.history_len
         self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
 
+    def compute_deep_min_pitch(self, target_height: float) -> float:
+        """深しゃがみ域（< walk_min_height）で要求される最小前傾ピッチ [rad] を返す．"""
+        if not (self.enable_height_cmd and self.walk_min_height > self.height_range[0] + 1e-4):
+            return 0.0
+        deep_alpha = min(
+            1.0,
+            max(0.0, (self.walk_min_height - float(target_height)) / max(1e-3, self.walk_min_height - self.height_range[0])),
+        )
+        return self.deep_min_pitch * deep_alpha
+
     def configure_for_policy_dims(self, in_dim: int, out_dim: int | None = None) -> None:
-        """チェックポイント入出力次元に応じて制御対象（full/lower）・高さ指令有無・線形速度有無を自動整合する．"""
+        """チェックポイント入出力次元に応じて制御対象（full/lower）・高さ/ピッチ指令有無・線形速度有無を自動整合する．"""
         if out_dim is not None:
             if out_dim == len(self.leg_indices):
                 self.control_scope = "lower_body"
@@ -285,10 +303,12 @@ class G1Sim2SimController:
             self.last_actions = np.zeros(self.num_actions, dtype=np.float64)
 
         dim_candidates = {
-            (13 + 3 * self.num_actions) * self.history_len: (False, False),
-            (14 + 3 * self.num_actions) * self.history_len: (True, False),
-            (16 + 3 * self.num_actions) * self.history_len: (False, True),
-            (17 + 3 * self.num_actions) * self.history_len: (True, True),
+            (13 + 3 * self.num_actions) * self.history_len: (False, False, False),
+            (14 + 3 * self.num_actions) * self.history_len: (True, False, False),
+            (15 + 3 * self.num_actions) * self.history_len: (True, True, False),
+            (16 + 3 * self.num_actions) * self.history_len: (False, False, True),
+            (17 + 3 * self.num_actions) * self.history_len: (True, False, True),
+            (18 + 3 * self.num_actions) * self.history_len: (True, True, True),
         }
         if in_dim not in dim_candidates:
             expected = sorted(dim_candidates.keys())
@@ -296,7 +316,7 @@ class G1Sim2SimController:
                 f"Checkpoint obs_dim ({in_dim}) does not match {self.num_actions}-action "
                 f"history_len={self.history_len} expected dims ({expected})."
             )
-        self.enable_height_cmd, self.include_actor_lin_vel = dim_candidates[in_dim]
+        self.enable_height_cmd, self.enable_pitch_cmd, self.include_actor_lin_vel = dim_candidates[in_dim]
         self._recompute_obs_dims()
 
     def configure_for_policy_in_dim(self, in_dim: int) -> None:
@@ -336,6 +356,7 @@ class G1Sim2SimController:
         mj_data: mujoco.MjData,
         command: np.ndarray,
         target_height: float | None = None,
+        target_pitch: float | None = None,
     ) -> None:
         """G1 を初期スポーン位置・立位関節角に配置し，観測履歴バッファを同期する．"""
         mj_data.qpos[:] = 0.0
@@ -349,7 +370,14 @@ class G1Sim2SimController:
         self.last_actions.fill(0.0)
         self.target_dof_pos[:] = self.default_dof_pos
         self.gait_phase = 0.0
-        single_obs = self.compute_single_obs(mj_data, command, target_height=target_height)
+        self.target_height = self.nominal_base_height if target_height is None else float(target_height)
+        self.target_pitch = 0.0 if target_pitch is None else float(target_pitch)
+        single_obs = self.compute_single_obs(
+            mj_data,
+            command,
+            target_height=self.target_height,
+            target_pitch=self.target_pitch,
+        )
         for h in range(self.history_len):
             self.obs_history[h, :] = single_obs
 
@@ -388,6 +416,7 @@ class G1Sim2SimController:
         mj_data: mujoco.MjData,
         command: np.ndarray,
         target_height: float | None = None,
+        target_pitch: float | None = None,
     ) -> np.ndarray:
         """現在の 1 フレーム分 Actor 観測ベクトルを計算する．"""
         _, base_quat, local_lin_vel, local_ang_vel = self.read_base_state(mj_data)
@@ -411,8 +440,11 @@ class G1Sim2SimController:
 
         parts = [cmd * self.cmd_scale]
         if self.enable_height_cmd:
-            h_val = self.nominal_base_height if target_height is None else float(target_height)
+            h_val = self.target_height if target_height is None else float(target_height)
             parts.append(np.array([h_val - self.nominal_base_height], dtype=np.float64))
+        if self.enable_pitch_cmd:
+            p_val = self.target_pitch if target_pitch is None else float(target_pitch)
+            parts.append(np.array([p_val], dtype=np.float64))
         parts.extend(
             [
                 projected_gravity,
@@ -439,9 +471,13 @@ class G1Sim2SimController:
         command: np.ndarray,
         control_dt: float,
         target_height: float | None = None,
+        target_pitch: float | None = None,
     ) -> np.ndarray:
         """現在の観測履歴からポリシー推論を行い目標関節角と歩行位相を更新する．"""
-        del target_height
+        if target_height is not None:
+            self.target_height = float(target_height)
+        if target_pitch is not None:
+            self.target_pitch = float(target_pitch)
         obs_flat = torch.from_numpy(self.obs_history.reshape(1, -1)).to(device=device, dtype=torch.float32)
         with torch.no_grad():
             raw_action = policy(obs_flat).squeeze(0).detach().cpu().numpy().astype(np.float64)
@@ -465,9 +501,15 @@ class G1Sim2SimController:
         mj_data: mujoco.MjData,
         command: np.ndarray,
         target_height: float | None = None,
+        target_pitch: float | None = None,
     ) -> None:
         """次ステップ用の単フレーム観測を履歴バッファ末尾へプッシュする．"""
-        single_obs = self.compute_single_obs(mj_data, command, target_height=target_height)
+        single_obs = self.compute_single_obs(
+            mj_data,
+            command,
+            target_height=target_height,
+            target_pitch=target_pitch,
+        )
         self.obs_history = np.roll(self.obs_history, shift=-1, axis=0)
         self.obs_history[-1, :] = single_obs
 
@@ -567,10 +609,18 @@ class TeleopCommandState:
     adjust_rate: float = 0.50  # [unit / s]
     height_min: float = 0.55
     height_max: float = 0.78
+    walk_min_height: float = 0.55
     nominal_height: float = 0.78
     height_rate: float = 0.15  # [m / s]
     target_height_goal: float | None = None
     target_height: float | None = None
+    enable_pitch_cmd: bool = False
+    pitch_min: float = -0.25
+    pitch_max: float = 0.61
+    deep_min_pitch: float = 0.55
+    pitch_rate: float = 0.50
+    target_pitch_goal: float = 0.0
+    target_pitch: float = 0.0
     policy_active: bool = False
     emergency_stop: bool = False
 
@@ -587,12 +637,20 @@ class TeleopCommandState:
         self.bwd_speed = min(self.max_bwd_speed, max(self.min_bwd_speed, self.bwd_speed))
         self.lat_speed = min(self.max_lat_speed, max(self.min_lat_speed, self.lat_speed))
         self.yaw_speed = min(self.max_yaw_speed, max(self.min_yaw_speed, self.yaw_speed))
+        self.height_min = float(self.height_min)
+        self.height_max = max(self.height_min, float(self.height_max))
+        self.walk_min_height = min(self.height_max, max(self.height_min, float(self.walk_min_height)))
         if self.target_height_goal is None:
             self.target_height_goal = self.nominal_height
         self.target_height_goal = min(self.height_max, max(self.height_min, float(self.target_height_goal)))
         if self.target_height is None:
             self.target_height = self.target_height_goal
         self.target_height = min(self.height_max, max(self.height_min, float(self.target_height)))
+        self.pitch_min = float(self.pitch_min)
+        self.pitch_max = max(self.pitch_min, float(self.pitch_max))
+        self.pitch_rate = max(1e-3, float(self.pitch_rate))
+        self.target_pitch_goal = min(self.pitch_max, max(self.pitch_min, float(self.target_pitch_goal)))
+        self.target_pitch = min(self.pitch_max, max(self.pitch_min, float(self.target_pitch)))
 
     @classmethod
     def from_env_cfg(
@@ -604,7 +662,7 @@ class TeleopCommandState:
         initial_height: float | None = None,
         height_rate: float = 0.15,
     ) -> TeleopCommandState:
-        """``--env_cfg`` で読み込んだ環境設定辞書の ``commands`` および ``height_commands`` から上下限を構築する．"""
+        """``--env_cfg`` で読み込んだ環境設定辞書の ``commands`` / ``height_commands`` / ``pitch_commands`` から上下限を構築する．"""
         cmd_cfg = env_cfg.get("commands", {})
         lin_x = cmd_cfg.get("lin_vel_x", [-0.6, 1.0])
         lin_y = cmd_cfg.get("lin_vel_y", [-0.4, 0.4])
@@ -624,7 +682,10 @@ class TeleopCommandState:
         height_cfg = env_cfg.get("height_commands", {})
         h_range = height_cfg.get("base_height", [0.55, 0.78])
         h_min, h_max = float(h_range[0]), float(h_range[1])
+        walk_min_h = float(height_cfg.get("walk_min_height", h_min))
         init_h = nom_h if initial_height is None else min(h_max, max(h_min, float(initial_height)))
+        pitch_cfg = env_cfg.get("pitch_commands", {})
+        p_range = pitch_cfg.get("pelvis_pitch", [-0.25, 0.61])
 
         return cls(
             min_fwd_speed=min(max_fwd, max(0.0, db_x)),
@@ -637,10 +698,15 @@ class TeleopCommandState:
             max_yaw_speed=max_yaw,
             height_min=h_min,
             height_max=h_max,
+            walk_min_height=walk_min_h,
             nominal_height=nom_h,
             height_rate=float(height_rate),
             target_height_goal=init_h,
             target_height=init_h,
+            enable_pitch_cmd=bool(pitch_cfg.get("enabled", False)),
+            pitch_min=float(p_range[0]),
+            pitch_max=float(p_range[1]),
+            deep_min_pitch=float(pitch_cfg.get("deep_min_pitch", 0.55)),
             policy_active=policy_active,
             emergency_stop=emergency_stop,
         )
@@ -659,14 +725,19 @@ class TeleopCommandState:
         """目標高さゴールのみを立位基準高さへ戻し，次ステップ以降の補間で滑らかに復帰させる．"""
         self.target_height_goal = min(self.height_max, max(self.height_min, self.nominal_height))
 
+    def reset_pitch(self) -> None:
+        """目標骨盤ピッチゴールを垂直（0 rad）へ戻す．"""
+        self.target_pitch_goal = 0.0
+
     def update(self, pressed_keys: set[str], dt: float) -> np.ndarray:
-        """現在押し続けられているキー集合から速度・高さ設定更新と目標コマンド [vx, vy, wz] を返す．"""
+        """現在押し続けられているキー集合から速度・高さ・ピッチ更新と目標コマンド [vx, vy, wz] を返す．"""
         keys = {k.lower() for k in pressed_keys}
+        dt_pos = max(0.0, float(dt))
         speed_delta = 0.0
         if "r" in keys and "f" not in keys:
-            speed_delta = self.adjust_rate * dt
+            speed_delta = self.adjust_rate * dt_pos
         elif "f" in keys and "r" not in keys:
-            speed_delta = -self.adjust_rate * dt
+            speed_delta = -self.adjust_rate * dt_pos
 
         if speed_delta != 0.0:
             min_fwd = float(self.min_fwd_speed if self.min_fwd_speed is not None else self.min_speed)
@@ -685,16 +756,40 @@ class TeleopCommandState:
         assert self.target_height_goal is not None
         assert self.target_height is not None
         if "u" in keys and "j" not in keys:
-            self.target_height_goal = min(self.height_max, self.target_height_goal + self.height_rate * dt)
+            self.target_height_goal = min(self.height_max, self.target_height_goal + self.height_rate * dt_pos)
         elif "j" in keys and "u" not in keys:
-            self.target_height_goal = max(self.height_min, self.target_height_goal - self.height_rate * dt)
+            self.target_height_goal = max(self.height_min, self.target_height_goal - self.height_rate * dt_pos)
 
-        max_h_step = max(0.0, self.height_rate * dt)
+        max_h_step = max(0.0, self.height_rate * dt_pos)
         h_diff = self.target_height_goal - self.target_height
         if abs(h_diff) <= max_h_step:
             self.target_height = self.target_height_goal
         else:
             self.target_height += max_h_step if h_diff > 0.0 else -max_h_step
+
+        if "t" in keys and "g" not in keys:
+            self.target_pitch_goal = min(self.pitch_max, self.target_pitch_goal + self.pitch_rate * dt_pos)
+        elif "g" in keys and "t" not in keys:
+            self.target_pitch_goal = max(self.pitch_min, self.target_pitch_goal - self.pitch_rate * dt_pos)
+
+        if self.enable_pitch_cmd and self.walk_min_height > self.height_min + 1e-4:
+            deep_alpha = min(
+                1.0,
+                max(0.0, (self.walk_min_height - self.target_height) / max(1e-3, self.walk_min_height - self.height_min)),
+            )
+            min_req_pitch = self.deep_min_pitch * deep_alpha
+        else:
+            min_req_pitch = 0.0
+        eff_p_goal = min(self.pitch_max, max(self.pitch_min, max(self.target_pitch_goal, min_req_pitch)))
+        max_p_step = max(0.0, self.pitch_rate * dt_pos)
+        p_diff = eff_p_goal - self.target_pitch
+        if abs(p_diff) <= max_p_step:
+            self.target_pitch = eff_p_goal
+        else:
+            self.target_pitch += max_p_step if p_diff > 0.0 else -max_p_step
+
+        if self.target_height < (self.walk_min_height - 1e-4):
+            return np.zeros(3, dtype=np.float64)
 
         vx = (self.fwd_speed if "w" in keys else 0.0) - (self.bwd_speed if "s" in keys else 0.0)
         vy = (self.lat_speed if "a" in keys else 0.0) - (self.lat_speed if "d" in keys else 0.0)
