@@ -290,3 +290,7 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
 
 > [!WARNING]
 > GTX 1080 Ti（Pascal）では MuJoCo Warp の Newton ソルバ／密分解が動作しないため，`jacobian = "sparse"`，`solver = "cg"` を設定しています（`gym_modules/mjlab/squat/config/g1_23dof/env_cfgs.py`）．
+
+## ライセンス <a id="license"></a>
+
+`gym_modules/mjlab/`，`assets/robots/unitree_g1_mjlab/` および `tasks/mjlab_train.py`，`tasks/mjlab_play.py`，`tasks/mjlab_list_envs.py` は [unitree_rl_mjlab](https://github.com/unitreerobotics/unitree_rl_mjlab)（Apache License 2.0）に由来するコード・モデルを含み，同ライセンスに従います．ライセンス全文は [`gym_modules/mjlab/LICENSE`](gym_modules/mjlab/LICENSE)，由来と変更点は [`gym_modules/mjlab/NOTICE.md`](gym_modules/mjlab/NOTICE.md) を参照してください．

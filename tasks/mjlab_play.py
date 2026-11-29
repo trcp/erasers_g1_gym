@@ -1,4 +1,7 @@
-"""Script to play RL agent with RSL-RL."""
+"""Script to play RL agent with RSL-RL.
+
+Modified from unitree_rl_mjlab scripts/play.py (Apache-2.0); see gym_modules/mjlab/NOTICE.md.
+"""
 
 import os
 import sys

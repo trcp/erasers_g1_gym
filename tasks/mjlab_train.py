@@ -1,4 +1,7 @@
-"""Script to train RL agent with RSL-RL."""
+"""Script to train RL agent with RSL-RL.
+
+Modified from unitree_rl_mjlab scripts/train.py (Apache-2.0); see gym_modules/mjlab/NOTICE.md.
+"""
 
 import logging
 import os

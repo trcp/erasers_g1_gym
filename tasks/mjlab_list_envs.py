@@ -1,4 +1,7 @@
-"""Script to list mjlab environments."""
+"""Script to list mjlab environments.
+
+Modified from unitree_rl_mjlab scripts/list_envs.py (Apache-2.0); see gym_modules/mjlab/NOTICE.md.
+"""
 
 import tyro
 from prettytable import PrettyTable
