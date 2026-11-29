@@ -4,6 +4,9 @@ num_envs: 4096
 env_spacing: [2.5, 2.5]
 episode_length_s: 20.0
 sim_dt: 0.005
+sim_substeps: 1
+rigid_iterations: 25
+enable_self_collision: true
 decimation: 4
 history_len: 5
 
@@ -73,8 +76,10 @@ domain_rand:
   com_displacement_range: [-0.03, 0.03]
   randomize_armature: true
   armature_scale_range: [0.7, 1.5]
+  min_armature: 0.01
   randomize_damping: true
   damping_scale_range: [0.7, 1.5]
+  min_damping: 0.05
   randomize_action_delay: true
   max_delay_steps: 1
   push_robots: true

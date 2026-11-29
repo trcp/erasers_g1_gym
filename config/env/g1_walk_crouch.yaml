@@ -6,6 +6,9 @@ num_envs: 4096
 env_spacing: [2.5, 2.5]
 episode_length_s: 20.0
 sim_dt: 0.005
+sim_substeps: 1
+rigid_iterations: 25
+enable_self_collision: true
 decimation: 4
 history_len: 5
 
@@ -112,8 +115,10 @@ domain_rand:
   external_wrench_force_z: [-20.0, 5.0]
   randomize_armature: true
   armature_scale_range: [0.7, 1.5]
+  min_armature: 0.01
   randomize_damping: true
   damping_scale_range: [0.7, 1.5]
+  min_damping: 0.05
   randomize_frictionloss: true
   frictionloss_scale_range: [0.5, 3.0]
   randomize_action_delay: true
