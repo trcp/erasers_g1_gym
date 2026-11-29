@@ -205,3 +205,88 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
    |`7` / `8`|吊り下げ長さの短縮 / 延長|吊り下げ高さを `0.1 m` 単位で調整|
    |`P`|ポリシー起動／一時停止|起動時は停止状態（物理時間進行）で待機|
    |`X`|緊急停止（タスクキル）|即座に物理停止・ウィンドウ終了|
+
+## mjlab 屈伸・前傾学習（`-e mjlab` 環境） <a id="mjlab-squat"></a>
+
+[mjlab](https://github.com/mujocolab/mjlab)（MuJoCo Warp）を用いて，Unitree G1 23-DOF に上体を安定させたまま屈伸・前傾させる方策を学習します．g1_mjlab（[unitree_rl_mjlab](https://github.com/unitreerobotics/unitree_rl_mjlab) @ `1425b15` ベース）の屈伸タスク一式を移植したもので，タスク ID・報酬・観測（actor 67 / critic 79 次元）・行動（脚 12 ＋ `waist_yaw` の 13 関節）は同一です．
+
+> [!NOTE]
+> 学習には `assets/robots/unitree_g1_mjlab/g1_23dof.xml`（unitree_rl_mjlab 同梱モデルのコピー）を使用します．`erasers_g1_description` の `g1_23dof.xml` は関節構成（29 関節）・質量・接触形状・足先 site が異なるため，そのままでは使用できません．
+
+1. **mjlab 環境のインストールおよび動作確認**<br>
+   Python 3.11 ＋ PyTorch cu126（Pascal / sm_61 対応）の独立環境（`-e mjlab`）を構築し，Lean-V5 タスクを少数並列で生成・数ステップ実行して観測次元を確認します．
+   ```bash
+   pixi install -e mjlab
+   ```
+   ```bash
+   pixi run -e mjlab python -m tests.check_mjlab
+   ```
+   ```bash
+   pixi run -e mjlab python -m tasks.mjlab_list_envs
+   ```
+
+> [!TIP]
+> `--all` を指定すると登録済み Squat 系全 24 タスクの設定生成のみを確認できます．
+
+1. **学習の実行**<br>
+   重みを wandb にアップロードしないよう，常に `--agent.upload-model=False` を付与します．ログは `logs/rsl_rl/<experiment_name>/<タイムスタンプ>/` に保存されます．
+   ```bash
+   pixi run -e mjlab python -m tasks.mjlab_train Unitree-G1-23Dof-Squat-Upright --env.scene.num-envs=4096 --agent.wandb-project=g1_mjlab --agent.upload-model=False --gpu-ids all
+   ```
+   wandb を使用しない場合は `--agent.logger=tensorboard` を指定します．
+
+   |オプション|説明|
+   |:---|:---|
+   |`--env.scene.num-envs`|並列環境数（学習時は `4096`）|
+   |`--agent.max-iterations`|学習イテレーション数（既定はタスクごとの値）|
+   |`--agent.resume=True --agent.load-run=<dir> --agent.load-checkpoint=<pt>`|同一実験フォルダ内の重みから再開|
+   |`--agent.logger`|`wandb`（既定）または `tensorboard`|
+   |`--gpu-ids`|`all` で全 GPU（torchrunx），省略時は GPU 0|
+
+1. **段階的なファインチューニング手順**<br>
+   各段階は前段階の採用重みを `logs/rsl_rl/<次段階の experiment_name>/0000_init_*/` に置き，`--agent.resume=True --agent.load-run=0000_init_* --agent.load-checkpoint=model_<N>.pt` で再開して学習します（イテレーション番号は継続）．
+   ```bash
+   pixi run -e mjlab python -m tasks.mjlab_adapt_arm_normalizer --ranges full --amp 1.0 --src <Lean-V4>/model_14796.pt --dst logs/rsl_rl/g1_23dof_squat_upright_deep_robust_lean_v5/0000_init_v4/model_14796.pt
+   ```
+   ```bash
+   pixi run -e mjlab python -m tasks.mjlab_train Unitree-G1-23Dof-Squat-Upright-Deep-Robust-Lean-V5 --env.scene.num-envs=4096 --agent.wandb-project=g1_mjlab --agent.upload-model=False --gpu-ids all --agent.resume=True --agent.load-run=0000_init_v4 --agent.load-checkpoint=model_14796.pt
+   ```
+   g1_mjlab で採用された系列は以下の通りです（タスク ID は `Unitree-G1-23Dof-Squat-` 以降を記載）．
+
+   |段階|タスク ID|出発点の作成|イテレーション|採用重み|
+   |:---|:---|:---|:---|:---|
+   |上体直立|`Upright`|ゼロから|0 → 3000|`model_3000`|
+   |深い屈伸（0.50 m）|`Upright-Deep`|コピー|3000 → 4499|`model_4499`|
+   |指令変化への頑健化|`Upright-Deep-Robust`|コピー|4499 → 5498|`model_5498`（`squat/v0`）|
+   |腕外乱 段階 1|`Upright-Deep-Robust-Arms-V2-Base`|`adapt_arm_normalizer --ranges v2 --amp 0.65`|5498 → 6497|`model_6497`|
+   |腕外乱 段階 2|`Upright-Deep-Robust-Arms-V3`|`adapt_arm_normalizer --ranges v3 --amp 1.0`|6497 → 7996|`model_7996`|
+   |腕外乱 段階 3|`Upright-Deep-Robust-Arms-V4`|`adapt_arm_normalizer --ranges v4 --amp 1.0`|7996 → 9495|`model_8800`（`squat/v1`）|
+   |前傾 0〜30°|`Upright-Deep-Robust-Lean-V1`|`adapt_lean_input`（前傾入力の追加）|8800 → 10299|`model_10299`|
+   |前傾 0〜45°|`Upright-Deep-Robust-Lean-V2`|`adapt_lean_input`|10299 → 11798|`model_11798`（`squat/v2`）|
+   |背中の PC ＋ 強い押し|`Upright-Deep-Robust-Lean-V3`|`adapt_lean_input`|11798 → 13297|`model_13297`|
+   |PC あり・なし両対応|`Upright-Deep-Robust-Lean-V4`|`adapt_lean_input`|13297 → 14796|`model_14796`（`squat/v3`）|
+   |腕の全可動域|`Upright-Deep-Robust-Lean-V5`|`adapt_arm_normalizer --ranges full --amp 1.0`|14796 → 16295|`model_16000`（`squat/v4`）|
+
+> [!IMPORTANT]
+> `adapt_*` は既定で `common_step_counter` を `0` に戻し，各カリキュラムを最初から開始させます．Arms 系 3 段階は当時この処理が無かったため，同一条件で再現する場合は `--step-counter` に元の値（V2-Base `132024`，V3 `156024`，V4 `192024`）を指定します．
+
+1. **評価・再生・ONNX 書き出し**<br>
+   ```bash
+   pixi run -e mjlab python -m tasks.mjlab_eval_squat --task Unitree-G1-23Dof-Squat-Upright-Deep-Robust-Lean-V5-Fixed --checkpoint-files <path/to/model.pt> --lean-deg 30 --backpack-kg 0
+   ```
+   ```bash
+   pixi run -e mjlab python -m tasks.mjlab_play Unitree-G1-23Dof-Squat-Upright-Deep-Robust-Lean-V5-Fixed --checkpoint-file <path/to/model.pt> --viewer viser
+   ```
+   ```bash
+   pixi run -e mjlab python -m tasks.mjlab_export_onnx Unitree-G1-23Dof-Squat-Upright-Deep-Robust-Lean-V5 --checkpoint-file <path/to/model.pt>
+   ```
+   `-Fixed` 付きタスクは腕を既定姿勢で保持する評価専用設定です（学習には使用しません）．
+
+1. **腕目標姿勢の干渉チェック（CPU）**<br>
+   Lean-V5 が使用する非接触姿勢バンク `gym_modules/mjlab/squat/data/arm_bank_full.npz` の接触率を確認します．
+   ```bash
+   CUDA_VISIBLE_DEVICES="" pixi run -e mjlab python -m tasks.mjlab_arm_pose_check --ranges full --use-bank gym_modules/mjlab/squat/data/arm_bank_full.npz
+   ```
+
+> [!WARNING]
+> GTX 1080 Ti（Pascal）では MuJoCo Warp の Newton ソルバ／密分解が動作しないため，`jacobian = "sparse"`，`solver = "cg"` を設定しています（`gym_modules/mjlab/squat/config/g1_23dof/env_cfgs.py`）．
