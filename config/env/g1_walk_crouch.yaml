@@ -22,34 +22,34 @@ genesis_logging_level: "warning"
 
 # 目標速度コマンド範囲・サンプリング確率（静止・前進・後退・横歩き・旋回・全方位の均衡混合）
 commands:
-  lin_vel_x: [-0.6, 3.0]
+  lin_vel_x: [-0.8, 2.0]
   lin_vel_y: [-0.5, 0.5]
   ang_vel_yaw: [-1.57, 1.57]
   deadband_lin_vel_x: 0.15
   deadband_lin_vel_y: 0.08
   deadband_ang_vel_yaw: 0.08
-  standing_prob: 0.22
-  forward_prob: 0.20
+  standing_prob: 0.16
+  forward_prob: 0.24
   backward_prob: 0.16
-  lateral_prob: 0.15
-  turn_prob: 0.15
+  lateral_prob: 0.16
+  turn_prob: 0.16
   omni_prob: 0.12
   resampling_time_s: 8.0
 
-# 目標ベース高さコマンド設定（しゃがみ・立位連続遷移＋前傾深しゃがみ 0.32 m）
+# 目標ベース高さコマンド設定（しゃがみ・立位連続遷移＋性能連動カリキュラム＋前傾深しゃがみ 0.32 m）
 height_commands:
   enabled: true
   base_height: [0.32, 0.78]
   walk_min_height: 0.55
-  deep_crouch_prob: 0.20
+  deep_crouch_prob: 0.15
   nominal_prob: 0.20
-  curriculum_start: 0.3
+  curriculum_start: 0.0
   curriculum_iters: 3000
-  vel_weight_min_scale: 0.5
-  vel_sigma_max_scale: 2.0
-  squat_pose_std_threshold: 0.02
+  vel_weight_min_scale: 0.80
+  vel_sigma_max_scale: 1.35
+  squat_pose_std_threshold: 0.05
   squat_pose_std_min: 1.8
-  squat_hip_align_std_min: 0.50
+  squat_hip_align_std_min: 0.25
 
 # 目標骨盤ピッチコマンド設定（g1_23dof / g1_29dof 共通胴体前後傾制御）
 pitch_commands:
@@ -57,7 +57,7 @@ pitch_commands:
   pelvis_pitch: [-0.25, 0.61]
   deep_min_pitch: 0.55
   nominal_prob: 0.25
-  curriculum_start: 0.3
+  curriculum_start: 0.0
   curriculum_iters: 3000
   pitch_pose_std_threshold: 0.03
 
@@ -75,9 +75,11 @@ gait:
   feet_distance_range: [0.18, 0.30]
   arm_swing_amp: 0.25
 
-# 観測構成設定（Asymmetric Actor-Critic: Actor から実機未取得の線形速度を除外）
+# 観測構成設定（Asymmetric Actor-Critic + 上半身自己受容＋特権 DR コンテキスト ξ）
 obs:
   include_actor_lin_vel: false
+  include_upper_body_obs: true
+  include_dr_privileged: true
 
 # 観測スケーリング係数
 obs_scales:
@@ -95,17 +97,19 @@ domain_rand:
   kp_range: [0.85, 1.15]
   kd_range: [0.80, 1.25]
   randomize_base_mass: true
-  added_mass_range: [-1.0, 5.0]
+  added_mass_range: [-0.5, 3.5]
   randomize_com_displacement: true
-  com_displacement_range: [-0.05, 0.05]
+  com_displacement_range: [-0.03, 0.03]
+  randomize_joint_offset: true
+  joint_offset_range: [-0.03, 0.03]
   randomize_wrist_mass: true
-  wrist_added_mass_range: [0.0, 2.0]
+  wrist_added_mass_range: [0.0, 1.5]
   wrist_mass_nominal_prob: 0.25
   randomize_external_wrench: true
   external_wrench_interval_range: [4.0, 8.0]
   external_wrench_zero_prob: 0.35
-  external_wrench_force_xy: [-15.0, 15.0]
-  external_wrench_force_z: [-25.0, 5.0]
+  external_wrench_force_xy: [-12.0, 12.0]
+  external_wrench_force_z: [-20.0, 5.0]
   randomize_armature: true
   armature_scale_range: [0.7, 1.5]
   randomize_damping: true
@@ -116,7 +120,7 @@ domain_rand:
   max_delay_steps: 1
   push_robots: true
   push_interval_s: 6.0
-  max_push_vel_xy: 0.80
+  max_push_vel_xy: 0.50
   push_recovery_duration_s: 1.8
   randomize_init_pose: true
   init_roll_pitch_range: 0.08
@@ -131,24 +135,29 @@ domain_rand:
   waist_pose_scale: 0.85
   arm_pose_scale: 0.7
   arm_nominal_prob: 0.25
-  arm_curriculum_start: 0.3
+  arm_curriculum_start: 0.0
   arm_curriculum_end: 1.0
   arm_curriculum_iters: 3000
   arm_slew_rate: 1.5
 
-# カリキュラム学習設定（指定イテレーション到達後に目標速度範囲を段階拡張）
+# カリキュラム学習設定（Eden 式性能ゲート連動カリキュラム＋段階速度拡張）
 curriculum:
+  mode: "performance_gated"
+  gate_track_lin: 0.55
+  gate_ep_len: 550.0
+  gate_step_rate: 4.0e-5
+  dr_delay: 0.25
   enable_velocity_curriculum: true
   upgrade_iteration: 1000
 
-# 報酬ウェイト設定（実装側で全項に dt=0.02 を乗算し PPO スケールを安定化）
+# 報酬ウェイト設定（ゼロオフセット高さ・ピッチ誤差罰＋SuperMimic 下流速度バランス）
 rewards:
-  track_linear_velocity: 1.5
+  track_linear_velocity: 2.2
   track_angular_velocity: 1.5
-  track_base_height: 2.0
-  track_pelvis_pitch: 1.5
-  pose: 1.0
-  foot_gait: 0.5
+  track_base_height: 1.5
+  track_pelvis_pitch: 1.0
+  pose: 0.6
+  foot_gait: 0.8
   alive: 0.1
   body_orientation_l2: -2.0
   pelvis_orientation_l2: -0.5
@@ -162,10 +171,10 @@ rewards:
   soft_landing: -0.001
   action_rate_l2: -0.05
   joint_acc_l2: -2.5e-7
-  joint_pos_limits: -10.0
+  joint_pos_limits: -2.0
   joint_torques_l2: -1.0e-5
-  base_height_l2: -10.0
-  feet_distance: -3.0
+  base_height_l2: -5.0
+  feet_distance: -2.5
   termination_penalty: -200.0
   max_contact_force: 450.0
   body_weight_n: 343.0

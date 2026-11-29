@@ -157,7 +157,7 @@ def _run_teleop_glfw(
     window = glfw.create_window(
         width,
         height,
-        f"Unitree G1 ({robot_model}) Sim2Sim Teleop (P: Start/Pause, U/J/I: Height, T/G/Y: Pitch, X: E-Stop)",
+        f"Unitree G1 ({robot_model}) Sim2Sim Teleop (P: Start/Pause, U/J/I: Height, Left/Right/T/G/Y: Pitch, Up: Reset All, X: E-Stop)",
         None,
         None,
     )
@@ -177,10 +177,12 @@ def _run_teleop_glfw(
         controller.env_cfg,
         policy_active=False,
         emergency_stop=False,
-        initial_height=initial_height,
+        initial_height=initial_height if controller.enable_height_cmd else None,
         height_rate=height_rate,
     )
-    band = ElasticBand(enable=True)
+    teleop.enable_height_cmd = bool(controller.enable_height_cmd)
+    teleop.enable_pitch_cmd = bool(controller.enable_pitch_cmd)
+    band = ElasticBand(enable=False)
     band_body_id = resolve_band_body_id(mj_model)
     mouse_state = {"left": False, "middle": False, "right": False, "x": 0.0, "y": 0.0}
 
@@ -197,6 +199,8 @@ def _run_teleop_glfw(
         "j": glfw.KEY_J,
         "t": glfw.KEY_T,
         "g": glfw.KEY_G,
+        "left": glfw.KEY_LEFT,
+        "right": glfw.KEY_RIGHT,
     }
 
     def on_key(_win: Any, key: int, _scancode: int, action: int, _mods: int) -> None:
@@ -204,6 +208,8 @@ def _run_teleop_glfw(
             return
         if key == glfw.KEY_P:
             teleop.toggle_policy()
+        elif key == glfw.KEY_UP:
+            teleop.reset_pose()
         elif key == glfw.KEY_I:
             teleop.reset_height()
         elif key == glfw.KEY_Y:
@@ -348,7 +354,16 @@ def _run_teleop_glfw(
             status_str = "RUNNING" if teleop.policy_active else "PAUSED (Press P to Start)"
             hang_str = f"ON (len={band.length:.2f} m)" if band.enable else "OFF"
             tgt_h_val = float(current_height if current_height is not None else controller.nominal_base_height)
-            deep_tag = " [DEEP CROUCH: VEL LOCKED]" if tgt_h_val < (teleop.walk_min_height - 1e-4) else ""
+            deep_tag = (
+                " [DEEP CROUCH: VEL LOCKED]"
+                if (controller.enable_height_cmd and tgt_h_val < (teleop.walk_min_height - 1e-4))
+                else ""
+            )
+            height_str = (
+                f"{tgt_h_val:.3f} m / {float(base_pos[2]):.3f} m{deep_tag}"
+                if controller.enable_height_cmd
+                else f"-- / {float(base_pos[2]):.3f} m"
+            )
             meas_rpy_deg = quat_to_rpy_np(base_quat) * (180.0 / math.pi)
             pitch_str = (
                 f"{target_p:+.2f} rad ({math.degrees(target_p):+.1f} deg) / {meas_rpy_deg[1]:+.1f} deg"
@@ -362,7 +377,7 @@ def _run_teleop_glfw(
                 "Speed [fwd/bwd/lat/yaw]\n"
                 "Meas [vx, vy, wz]\n"
                 "Target / Meas Height\n"
-                "Target / Meas Pitch (T/G/Y)\n"
+                "Target / Meas Pitch (Left/Right/T/G/Y)\n"
                 "Crouch Keys"
             )
             right_col = (
@@ -371,9 +386,9 @@ def _run_teleop_glfw(
                 f"[{current_cmd[0]:+.2f}, {current_cmd[1]:+.2f}, {current_cmd[2]:+.2f}]\n"
                 f"[{teleop.fwd_speed:.2f} / {teleop.bwd_speed:.2f} / {teleop.lat_speed:.2f} / {teleop.yaw_speed:.2f}]\n"
                 f"[{local_lin_vel[0]:+.2f}, {local_lin_vel[1]:+.2f}, {local_ang_vel[2]:+.2f}]\n"
-                f"{tgt_h_val:.3f} m / {float(base_pos[2]):.3f} m{deep_tag}\n"
+                f"{height_str}\n"
                 f"{pitch_str}\n"
-                "U/J/I: Height | T/G/Y: Pitch"
+                "U/J/I: Height | Left/Right/T/G/Y: Pitch | Up: Reset All"
             )
             mujoco.mjr_overlay(
                 mujoco.mjtFont.mjFONT_NORMAL,
@@ -510,6 +525,15 @@ def main() -> int:
     if obs_dim != controller.num_obs or act_dim != controller.num_actions:
         raise ValueError(
             f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch G1Sim2SimController ({controller.num_obs} -> {controller.num_actions})."
+        )
+    want_height_cmd = bool(controller.env_cfg.get("height_commands", {}).get("enabled", False))
+    want_pitch_cmd = bool(controller.env_cfg.get("pitch_commands", {}).get("enabled", False))
+    if (want_height_cmd and not controller.enable_height_cmd) or (want_pitch_cmd and not controller.enable_pitch_cmd):
+        print(
+            f"CAUTION: Checkpoint {ckpt_path.name} (obs_dim={obs_dim}, act_dim={act_dim}) does not support "
+            f"height_cmd={want_height_cmd}/pitch_cmd={want_pitch_cmd} from {env_cfg_path.name} "
+            f"(resolved: height_cmd={controller.enable_height_cmd}, pitch_cmd={controller.enable_pitch_cmd}).",
+            file=sys.stderr,
         )
 
     mj_model = mujoco.MjModel.from_xml_path(str(scene_path))

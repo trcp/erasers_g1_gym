@@ -31,14 +31,18 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
    pixi run python -m tests.check_genesis --robot_model g1_23dof -v
    ```
    ```bash
-   pixi run python -m tests.check_genesis --robot_model g1_29dof -r logs/tests_check_g1_29dof.mp4
+   pixi run python -m tests.check_genesis --robot_model g1_29dof -v
    ```
+   |`g1_23dof` の場合|`g1_29dof` の場合|
+   |:---:|:---:|
+   |<img width=100% src="https://i.imgur.com/07Kag3P.gif"/>|<img width=100% src="https://i.imgur.com/nn9lq7O.gif"/>|
 
 1. **地形スポーン検証**<br>
    任意の地形コンフィグ上にスポーンする場合は `-t` または `--terrain` を指定します．
    ```bash
    pixi run python -m tests.check_terrain --robot_model g1_23dof -t config/terrain/stepping_stones_terrain.yaml
    ```
+   <img width=50% src="https://i.imgur.com/nE3YjRL.gif"/>
 
 > [!TIP]
 > `-r`（例: `logs/tests_check_terrain.mp4`）を指定するとヘッドレスで MP4 動画を保存できます．
@@ -158,36 +162,21 @@ Unitree G1（23-DOF `g1_23dof` および 29-DOF `g1_29dof` 両対応）を対象
      ```
 
 1. **ベクトル可視化仕様**<br>
-   `-v` または `-r` 指定時，カメラ対象ロボット周辺に目標速度（🟢），実測速度（🔵），旋回指令（🟡），足接地反力（🟠 / 上限超過 🔴），外乱プッシュ（🟣）の 3D 矢印を描画します（`--no_vectors` で非表示化可能）．
+   |色|ベクトル|意味|描画位置|
+   |:---|:---|:---|:---|
+   |🟢|目標速度|ボディ座標系の速度コマンド $`(v_x^*, v_y^*)`$ をワールド座標系に変換したもの．ロボットが進むべき方向と速さを表します．|ベース上方 0.52 m|
+   |🔵|実測速度|ベースの実際の水平速度 $`(v_x, v_y)`$．緑の矢印に近いほど，速度追従ができています．|ベース上方 0.56 m|
+   |🟡|旋回指令|ヨー角速度コマンド $`\omega_z^*`$ の回転方向．絶対値が 0.05 を超えるときのみ，骨盤前縁に接線方向の矢印として表示されます．|骨盤前縁|
+   |🟠|足の接地反力|左右の足にかかる 3 次元の接触力．長さは力の大きさに比例し，体重相当（276.5 N）が 0.7 m になります．力が 5 N 以下のとき（遊脚時）は表示されません．|足首の少し下|
+   |🔴|接地反力の超過|接地反力が許容上限（既定 360 N）を超えたときに，橙の矢印が赤に変わります．過大な着地衝撃の目安です．|足首の少し下|
+   |🟣|外乱プッシュ|`--push` 指定時に印加された速度外乱の方向と大きさ．印加後 0.6 秒間表示されます．|ベース上方 0.15 m|
 
 > [!NOTE]
 > 速度矢印の長さは実速度 [m/s] に `0.8` を乗じた値（m），外乱矢印は速度摂動に `1.5` を乗じた値，接地反力は標準体重 `343.0 N` が `0.7 m` となるスケールで描画されます．
 
-## MuJoCo-DDS 制御検証（`-e mujoco` 環境） <a id="mujoco-dds"></a>
-
-1. **MuJoCo 環境のインストール**<br>
-   Genesis 環境とは独立した MuJoCo + Unitree SDK2 Python 環境（`-e mujoco`）を構築します．
-   ```bash
-   pixi install -e mujoco
-   ```
-
-1. **2 プロセス DDS 結合テスト（`g1_23dof` / `g1_29dof`）**<br>
-   端末 1 で MuJoCo-DDS ブリッジ（`unitree_hg` 29 スロット・仮想吊り下げバネ `--elastic_band` 対応）を起動し，端末 2 から `CRC()` 付き `rt/lowcmd` を送信して応答を検証します．
-   ```bash
-   pixi run -e mujoco python -m tasks.mujoco_sim --robot_model g1_23dof --elastic_band -v
-   ```
-   ```bash
-   pixi run -e mujoco python -m tasks.mujoco_dds_test --robot_model g1_23dof --duration 6
-   ```
-   29-DOF モデルを検証する場合:
-   ```bash
-   pixi run -e mujoco python -m tasks.mujoco_sim --robot_model g1_29dof --elastic_band -r logs/mujoco_g1_29dof_dds_test.mp4 --duration 10
-   ```
-   ```bash
-   pixi run -e mujoco python -m tasks.mujoco_dds_test --robot_model g1_29dof --duration 6
-   ```
-
 ## MuJoCo Sim2Sim（`-e mujoco` 環境） <a id="mujoco-sim2sim"></a>
+
+<img width=50% src="https://i.imgur.com/rIAeGdl.gif"/>
 
 1. **単一プロセス Sim2Sim 推論・動画録画**<br>
    Genesis で学習したチェックポイント（`--task` および `--robot_model` に応じて自動選択）を単一プロセス上で起動した MuJoCo（`third_party/unitree_mujoco/unitree_robots/g1/scene_<23|29>dof.xml`）へ読み込み，`50 Hz` 推論＋`500 Hz` 物理ステップで検証します．

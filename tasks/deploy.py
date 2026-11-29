@@ -264,6 +264,39 @@ class WirelessRemoteParser:
             new_cmd = float(height_cmd) + (max_delta if diff > 0.0 else -max_delta)
         return new_goal, new_cmd
 
+    @staticmethod
+    def step_pitch_command(
+        remote: RemoteState,
+        pitch_goal: float,
+        pitch_cmd: float,
+        *,
+        up_pressed: bool,
+        min_req_pitch: float,
+        min_pitch: float,
+        max_pitch: float,
+        pitch_rate: float,
+        dt: float,
+    ) -> tuple[float, float]:
+        """十字キー左右 (``left``/``right``) と ``Up`` ボタンから目標骨盤ピッチをレート制限付きで滑らかに更新する．"""
+        if up_pressed:
+            new_goal = 0.0
+        elif remote.right and not remote.left:
+            new_goal = float(pitch_goal) + float(pitch_rate) * float(dt)
+        elif remote.left and not remote.right:
+            new_goal = float(pitch_goal) - float(pitch_rate) * float(dt)
+        else:
+            new_goal = float(pitch_goal)
+        new_goal = min(float(max_pitch), max(float(min_pitch), new_goal))
+
+        eff_goal = min(float(max_pitch), max(float(min_pitch), max(new_goal, float(min_req_pitch))))
+        max_delta = max(0.0, float(pitch_rate) * float(dt))
+        diff = eff_goal - float(pitch_cmd)
+        if abs(diff) <= max_delta:
+            new_cmd = eff_goal
+        else:
+            new_cmd = float(pitch_cmd) + (max_delta if diff > 0.0 else -max_delta)
+        return new_goal, min(float(max_pitch), max(float(min_pitch), new_cmd))
+
 
 def _resolve_path(project_root: Path, raw_path: str) -> Path:
     path = Path(raw_path).expanduser()
@@ -638,6 +671,7 @@ class G1RealDeployer:
         self.leg_indices: list[int] = [
             idx for idx, name in enumerate(self.joint_names) if any(k in name for k in ("hip_", "knee", "ankle_"))
         ]
+        self.arm_indices: list[int] = [idx for idx in range(self.num_dofs) if idx not in self.leg_indices]
         self.control_scope = str(self.env_cfg.get("control_scope", "full_body")).strip().lower()
         if self.control_scope not in ("full_body", "lower_body"):
             raise ValueError(f"Unsupported control_scope '{self.control_scope}' in env config.")
@@ -652,6 +686,7 @@ class G1RealDeployer:
         self.history_len = int(self.env_cfg.get("history_len", 5))
         obs_cfg = self.env_cfg.get("obs", {})
         self.include_actor_lin_vel = bool(obs_cfg.get("include_actor_lin_vel", False))
+        self.include_upper_body_obs = bool(obs_cfg.get("include_upper_body_obs", False))
         height_cfg = self.env_cfg.get("height_commands", {})
         self.enable_height_cmd = bool(height_cfg.get("enabled", False))
         pitch_cfg = self.env_cfg.get("pitch_commands", {})
@@ -752,29 +787,51 @@ class G1RealDeployer:
             )
         self.num_actions = int(act_dim)
 
-        dim_candidates = {
-            (13 + 3 * self.num_actions) * self.history_len: (False, False, False),
-            (14 + 3 * self.num_actions) * self.history_len: (True, False, False),
-            (15 + 3 * self.num_actions) * self.history_len: (True, True, False),
-            (16 + 3 * self.num_actions) * self.history_len: (False, False, True),
-            (17 + 3 * self.num_actions) * self.history_len: (True, False, True),
-            (18 + 3 * self.num_actions) * self.history_len: (True, True, True),
+        if obs_dim % self.history_len != 0:
+            raise ValueError(
+                f"Checkpoint obs_dim ({obs_dim}) is not divisible by history_len={self.history_len}."
+            )
+        single_dim = obs_dim // self.history_len
+        rem = single_dim - 3 * self.num_actions
+        dim_map: dict[int, tuple[bool, bool, bool]] = {
+            13: (False, False, False),
+            14: (True, False, False),
+            15: (True, True, False),
+            16: (False, False, True),
+            17: (True, False, True),
+            18: (True, True, True),
         }
-        if obs_dim not in dim_candidates:
+        n_upper = len(self.arm_indices) if self.control_scope == "lower_body" else 0
+        if rem in dim_map:
+            self.include_upper_body_obs = False
+            self.enable_height_cmd, self.enable_pitch_cmd, self.include_actor_lin_vel = dim_map[rem]
+        elif n_upper > 0 and (rem - n_upper) in dim_map:
+            self.include_upper_body_obs = True
+            self.enable_height_cmd, self.enable_pitch_cmd, self.include_actor_lin_vel = dim_map[rem - n_upper]
+        else:
+            expected = [(k + 3 * self.num_actions) * self.history_len for k in sorted(dim_map)]
+            if n_upper > 0:
+                expected += [(k + n_upper + 3 * self.num_actions) * self.history_len for k in sorted(dim_map)]
             raise ValueError(
                 f"Checkpoint dims ({obs_dim} -> {act_dim}) mismatch {self.robot_model} "
-                f"({sorted(dim_candidates.keys())} -> {self.num_actions})."
+                f"({expected} -> {self.num_actions})."
             )
-        self.enable_height_cmd, self.enable_pitch_cmd, self.include_actor_lin_vel = dim_candidates[obs_dim]
         if self.include_actor_lin_vel:
             print(
                 f"CAUTION: Legacy checkpoint expects actor lin_vel (obs_dim={obs_dim}); "
                 "real G1 may lack sportmode/odom and fall back to zero lin_vel.",
                 file=sys.stderr,
             )
-        cmd_dim = 3 + (1 if self.enable_height_cmd else 0) + (1 if self.enable_pitch_cmd else 0)
-        lv_dim = 3 if self.include_actor_lin_vel else 0
-        self.single_obs_dim = cmd_dim + 6 + lv_dim + 3 * self.num_actions + 4
+        want_height_cmd = bool(height_cfg.get("enabled", False))
+        want_pitch_cmd = bool(pitch_cfg.get("enabled", False))
+        if (want_height_cmd and not self.enable_height_cmd) or (want_pitch_cmd and not self.enable_pitch_cmd):
+            print(
+                f"CAUTION: Checkpoint (obs_dim={obs_dim}, act_dim={act_dim}) does not support "
+                f"height_cmd={want_height_cmd}/pitch_cmd={want_pitch_cmd} enabled in env config "
+                f"(resolved: height_cmd={self.enable_height_cmd}, pitch_cmd={self.enable_pitch_cmd}).",
+                file=sys.stderr,
+            )
+        self.single_obs_dim = single_dim
         self.num_obs = self.single_obs_dim * self.history_len
 
         self.crc = CRC()
@@ -839,6 +896,7 @@ class G1RealDeployer:
         self.arm_sdk_slot_active = np.zeros(self.num_dofs, dtype=bool)
         self.arm_sdk_ext_pitch_active = False
         self.arm_sdk_ext_pitch_goal = 0.0
+        self._arm_sdk_driving_pitch = False
         self._arm_sdk_policy_slot_set = {int(self.dds_slots[i]) for i in self.policy_action_indices}
         self._arm_sdk_equipped_slot_to_idx = {int(s): idx for idx, s in enumerate(self.dds_slots)}
 
@@ -961,8 +1019,10 @@ class G1RealDeployer:
         if 14 not in self._arm_sdk_equipped_slot_to_idx and self.enable_pitch_cmd:
             if alpha > 1e-6 and is_fresh and self.arm_sdk_ext_pitch_active:
                 self.pitch_goal = float(alpha * self.arm_sdk_ext_pitch_goal)
-            else:
+                self._arm_sdk_driving_pitch = True
+            elif self._arm_sdk_driving_pitch:
                 self.pitch_goal = 0.0
+                self._arm_sdk_driving_pitch = False
         return alpha
 
     def apply_arm_sdk_upper_blend(self, target_q: np.ndarray) -> np.ndarray:
@@ -1097,9 +1157,12 @@ class G1RealDeployer:
                 (dof_pos[act_idx] - self.default_dof_pos[act_idx]) * self.dof_pos_scale,
                 dof_vel[act_idx] * self.dof_vel_scale,
                 self.last_actions,
-                clock,
             ]
         )
+        if self.include_upper_body_obs and len(self.arm_indices) > 0:
+            arm_idx = np.asarray(self.arm_indices, dtype=np.intp)
+            parts.append((dof_pos[arm_idx] - self.default_dof_pos[arm_idx]) * self.dof_pos_scale)
+        parts.append(clock)
         return np.concatenate(parts).astype(np.float32)
 
     def pack_motor_cmd(
@@ -1213,8 +1276,8 @@ class G1RealDeployer:
             print("DRY-RUN MODE ('lo' only): ZERO_TORQUE(0.6s) -> DEFAULT_POS -> RUNNING_POLICY -> DAMPING_STOP.")
         else:
             print(
-                "State ZERO_TORQUE: Press [Start] for Locked Stand (DEFAULT_POS), "
-                "[A] (when upright) to start policy, [B] for Locked Stand, [Select/L1+R1] for emergency damping stop."
+                "State ZERO_TORQUE: [Start] Locked Stand, [A] Start Policy (upright), [B] Locked Stand, "
+                "[Left/Right] Pelvis Pitch, [Up] Reset All Pose, [Select/L1+R1] E-Stop."
             )
 
         def _handle_signal(_sig: int, _frame: Any) -> None:
@@ -1279,6 +1342,9 @@ class G1RealDeployer:
                     self.height_cmd = self.nominal_base_height
                     self.pitch_goal = 0.0
                     self.pitch_cmd = 0.0
+                    self.arm_sdk_ext_pitch_active = False
+                    self.arm_sdk_ext_pitch_goal = 0.0
+                    self._arm_sdk_driving_pitch = False
                     self.arm_sdk_alpha = 0.0
                     state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
                     print("[B] pressed -> stopping policy and transitioning to DEFAULT_POS (Locked Stand).")
@@ -1307,6 +1373,9 @@ class G1RealDeployer:
                         self.height_cmd = self.nominal_base_height
                         self.pitch_goal = 0.0
                         self.pitch_cmd = 0.0
+                        self.arm_sdk_ext_pitch_active = False
+                        self.arm_sdk_ext_pitch_goal = 0.0
+                        self._arm_sdk_driving_pitch = False
                         self.arm_sdk_alpha = 0.0
                         state_enter_mono = self._transition_state(DeployState.DEFAULT_POS, tick_start, gc_was_enabled)
                         print("Transition -> DEFAULT_POS (interpolating smoothly to Locked Stand pose).")
@@ -1374,6 +1443,12 @@ class G1RealDeployer:
                             height_rate=self.height_rate,
                             dt=self.control_dt,
                         )
+                        if up_pressed:
+                            self.arm_sdk_ext_pitch_active = False
+                            self.arm_sdk_ext_pitch_goal = 0.0
+                            self._arm_sdk_driving_pitch = False
+                            self.arm_sdk_target_weight = 0.0
+                            self.arm_sdk_slot_active[:] = False
                     if self.enable_height_cmd and self.height_cmd < (self.walk_min_height - 1e-4):
                         cmd_vel[:] = 0.0
 
@@ -1388,18 +1463,31 @@ class G1RealDeployer:
                                     / max(1e-3, self.walk_min_height - self.height_min),
                                 ),
                             )
-                            min_req_pitch = self.deep_min_pitch * deep_alpha
+                            min_req_pitch = self.deep_min_pitch * deep_alpha if deep_alpha > 1e-6 else self.pitch_min
                         else:
-                            min_req_pitch = 0.0
-                        eff_p_goal = float(np.clip(max(self.pitch_goal, min_req_pitch), self.pitch_min, self.pitch_max))
-                        max_p_step = self.pitch_rate * self.control_dt
-                        self.pitch_cmd = float(
-                            np.clip(
-                                self.pitch_cmd + np.clip(eff_p_goal - self.pitch_cmd, -max_p_step, max_p_step),
-                                self.pitch_min,
-                                self.pitch_max,
+                            min_req_pitch = self.pitch_min
+                        if not self.dry_run_lo and not self._arm_sdk_driving_pitch:
+                            self.pitch_goal, self.pitch_cmd = self.remote_parser.step_pitch_command(
+                                remote,
+                                self.pitch_goal,
+                                self.pitch_cmd,
+                                up_pressed=up_pressed,
+                                min_req_pitch=min_req_pitch,
+                                min_pitch=self.pitch_min,
+                                max_pitch=self.pitch_max,
+                                pitch_rate=self.pitch_rate,
+                                dt=self.control_dt,
                             )
-                        )
+                        else:
+                            eff_p_goal = float(np.clip(max(self.pitch_goal, min_req_pitch), self.pitch_min, self.pitch_max))
+                            max_p_step = self.pitch_rate * self.control_dt
+                            self.pitch_cmd = float(
+                                np.clip(
+                                    self.pitch_cmd + np.clip(eff_p_goal - self.pitch_cmd, -max_p_step, max_p_step),
+                                    self.pitch_min,
+                                    self.pitch_max,
+                                )
+                            )
                     cmd_vel_log = cmd_vel.copy()
                     cmd_height_log = float(self.height_cmd)
                     cmd_pitch_log = float(self.pitch_cmd)
