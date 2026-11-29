@@ -31,3 +31,6 @@ logs/
 
 # mjlab / wandb
 wandb/
+
+# Personal docs
+/docs
