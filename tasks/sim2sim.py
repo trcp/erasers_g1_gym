@@ -157,7 +157,7 @@ def _run_teleop_glfw(
     window = glfw.create_window(
         width,
         height,
-        f"Unitree G1 ({robot_model}) Sim2Sim Teleop (P: Start/Pause, U/J/I: Height, Left/Right/T/G/Y: Pitch, Up: Reset All, X: E-Stop)",
+        f"Unitree G1 ({robot_model}) Sim2Sim Teleop (P: Start/Pause, Up/Down: Height, Left/Right: Pitch, I: Reset Pose, X: E-Stop)",
         None,
         None,
     )
@@ -182,7 +182,7 @@ def _run_teleop_glfw(
     )
     teleop.enable_height_cmd = bool(controller.enable_height_cmd)
     teleop.enable_pitch_cmd = bool(controller.enable_pitch_cmd)
-    band = ElasticBand(enable=False)
+    band = ElasticBand(enable=True)
     band_body_id = resolve_band_body_id(mj_model)
     mouse_state = {"left": False, "middle": False, "right": False, "x": 0.0, "y": 0.0}
 
@@ -195,10 +195,8 @@ def _run_teleop_glfw(
         "e": glfw.KEY_E,
         "r": glfw.KEY_R,
         "f": glfw.KEY_F,
-        "u": glfw.KEY_U,
-        "j": glfw.KEY_J,
-        "t": glfw.KEY_T,
-        "g": glfw.KEY_G,
+        "up": glfw.KEY_UP,
+        "down": glfw.KEY_DOWN,
         "left": glfw.KEY_LEFT,
         "right": glfw.KEY_RIGHT,
     }
@@ -208,12 +206,8 @@ def _run_teleop_glfw(
             return
         if key == glfw.KEY_P:
             teleop.toggle_policy()
-        elif key == glfw.KEY_UP:
-            teleop.reset_pose()
         elif key == glfw.KEY_I:
-            teleop.reset_height()
-        elif key == glfw.KEY_Y:
-            teleop.reset_pitch()
+            teleop.reset_pose()
         elif key == glfw.KEY_X:
             teleop.trigger_emergency_stop()
         elif key in (glfw.KEY_7, glfw.KEY_8, glfw.KEY_9, glfw.KEY_KP_7, glfw.KEY_KP_8, glfw.KEY_KP_9):
@@ -290,6 +284,10 @@ def _run_teleop_glfw(
                 break
 
             held = {name for name, kcode in poll_keymap.items() if glfw.get_key(window, kcode) == glfw.PRESS}
+            if "up" in held:
+                held.add("u")
+            if "down" in held:
+                held.add("j")
             current_cmd = teleop.update(held, control_dt)
             current_height = teleop.target_height
             target_p = float(teleop.target_pitch) if controller.enable_pitch_cmd else 0.0
