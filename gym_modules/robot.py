@@ -22,20 +22,20 @@ from gym_modules.file_path_solver import mjcf_path_solver, urdf_path_solver
 _CLOCK_MIRROR_PERM: tuple[int, ...] = (2, 3, 0, 1)
 _MIRROR_SPEC_CACHE: dict[tuple[str, ...], tuple[tuple[int, ...], tuple[float, ...]]] = {}
 
-# 物理ソルバー発散検知・算術オーバーフロー防止上限（過渡接触インパルスを誤検知せず float32 二乗破綻前に捕捉）
-_MAX_SAFE_BASE_POS_OFFSET: float = 1.0e4
-_MAX_SAFE_BASE_LIN_VEL: float = 1.0e4
-_MAX_SAFE_BASE_ANG_VEL: float = 1.0e4
+# 物理ソルバー発散検知・算術オーバーフロー防止上限（正常運動では到達せず 2 乗爆発前に捕捉）
+_MAX_SAFE_BASE_POS_OFFSET: float = 100.0
+_MAX_SAFE_BASE_LIN_VEL: float = 50.0
+_MAX_SAFE_BASE_ANG_VEL: float = 100.0
 _MAX_SAFE_QUAT_COMPONENT: float = 100.0
-_MAX_SAFE_DOF_POS: float = 1.0e3
-_MAX_SAFE_DOF_VEL: float = 1.0e5
-_MAX_SAFE_DOF_ACC: float = 5.0e6
-_MAX_SAFE_DOF_TORQUE: float = 1.0e7
-_MAX_SAFE_PD_DEMAND: float = 1.0e7
-_MAX_SAFE_FEET_VEL: float = 1.0e4
-_MAX_SAFE_FEET_CLEAR_Z: float = 1.0e3
-_MAX_SAFE_FEET_DIST: float = 1.0e3
-_MAX_SAFE_CONTACT_FORCE: float = 1.0e7
+_MAX_SAFE_DOF_POS: float = 50.0
+_MAX_SAFE_DOF_VEL: float = 150.0
+_MAX_SAFE_DOF_ACC: float = 5.0e4
+_MAX_SAFE_DOF_TORQUE: float = 2.0e3
+_MAX_SAFE_PD_DEMAND: float = 5.0e3
+_MAX_SAFE_FEET_VEL: float = 50.0
+_MAX_SAFE_FEET_CLEAR_Z: float = 20.0
+_MAX_SAFE_FEET_DIST: float = 20.0
+_MAX_SAFE_CONTACT_FORCE: float = 2.0e4
 _MAX_SAFE_PUSH_VEL_XY: float = 6.0
 _QUAT_NORM_EPS: float = 1.0e-8
 
@@ -411,6 +411,12 @@ class UnitreeG1(VecEnv):
         self._arm_idx_tensor: torch.Tensor | None = (
             torch.tensor(self._arm_indices, device=self.device, dtype=torch.long) if self._arm_indices else None
         )
+        self._knee_indices: tuple[int, ...] = tuple(
+            idx for idx, name in enumerate(self._joint_names) if "knee" in name
+        )
+        self._knee_idx_tensor: torch.Tensor | None = (
+            torch.tensor(self._knee_indices, device=self.device, dtype=torch.long) if self._knee_indices else None
+        )
         self._squat_relax_act_mask: torch.Tensor | None = None
         self._squat_hip_align_act_mask: torch.Tensor | None = None
         self._upper_pose_scale: torch.Tensor | None = None
@@ -564,6 +570,8 @@ class UnitreeG1(VecEnv):
             self.squat_pose_std_threshold = float(height_cfg.get("squat_pose_std_threshold", 0.02))
             self.squat_pose_std_min = float(height_cfg.get("squat_pose_std_min", 1.0))
             self.squat_hip_align_std_min = float(height_cfg.get("squat_hip_align_std_min", 0.0))
+            self.standing_knee_min_rad = float(height_cfg.get("standing_knee_min_rad", 0.22))
+            self.walking_knee_min_rad = float(height_cfg.get("walking_knee_min_rad", 0.08))
 
             pitch_cfg = self.env_cfg.get("pitch_commands", {})
             self.enable_pitch_cmd = bool(pitch_cfg.get("enabled", False))
@@ -797,8 +805,8 @@ class UnitreeG1(VecEnv):
             substeps=self.sim_substeps,
         )
         self._batched_physics_info = self.num_envs > 1
+        # substep_dt は SimOptions(dt, substeps) から導出されるため RigidOptions.dt は省略し，sim_substeps > 1 との競合を防ぐ
         rigid_options = gs.options.RigidOptions(
-            dt=self.sim_dt,
             iterations=self.rigid_iterations,
             enable_self_collision=self.enable_self_collision,
             batch_dofs_info=self._batched_physics_info,
@@ -915,6 +923,7 @@ class UnitreeG1(VecEnv):
         self.actions = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
         self.last_actions = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
         self.last_last_actions = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
+        self._raw_unclipped_actions = torch.zeros(self.num_envs, self.num_actions, device=self.device, dtype=torch.float32)
         self._env_indices = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
         delay_len = max(1, self.max_delay_steps + 1)
         self._action_delay_steps = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
@@ -2005,8 +2014,9 @@ class UnitreeG1(VecEnv):
     ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict[str, Any]]:
         """アクションを適用してシミュレーションを進め，観測，報酬，終了フラグ，付加情報を返す．"""
         # NaN/Inf を除去したうえで過度なハードクリップによる勾配消失を防ぐ緩やかな安全域（[-10, 10]）で制約
-        actions_clean = torch.nan_to_num(actions.to(self.device), nan=0.0, posinf=10.0, neginf=-10.0)
-        self.actions = torch.clamp(actions_clean, -10.0, 10.0)
+        self._raw_unclipped_actions = torch.nan_to_num(actions.to(self.device), nan=0.0, posinf=100.0, neginf=-100.0)
+        actions_clean = torch.clamp(self._raw_unclipped_actions, -10.0, 10.0)
+        self.actions = actions_clean
 
         # 制御遅延リングバッファ更新（環境別 0..max_delay_steps ステップ遅れを実機 DDS 遅延模擬として適用）
         self._action_delay_buf = torch.roll(self._action_delay_buf, shifts=1, dims=1)
@@ -2344,6 +2354,7 @@ class UnitreeG1(VecEnv):
         self.actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.0
         self.last_last_actions[env_ids] = 0.0
+        self._raw_unclipped_actions[env_ids] = 0.0
         self._action_delay_buf[env_ids] = 0.0
         self._last_target_dof_pos[env_ids] = self.default_dof_pos.unsqueeze(0)
         self.episode_length_buf[env_ids] = 0
@@ -2938,6 +2949,22 @@ class UnitreeG1(VecEnv):
 
         # 8. 制御滑らかさ・物理可動域・ベース高さ・左右足間幅の正則化
         p_action_rate = torch.sum(torch.square(self.actions - self.last_actions), dim=1)
+        p_raw_action_excess = torch.sum(
+            torch.square(torch.clamp(torch.abs(self._raw_unclipped_actions) - 10.0, min=0.0)),
+            dim=1,
+        )
+        if self._knee_idx_tensor is not None and self._knee_idx_tensor.numel() > 0:
+            min_knee_req = torch.where(
+                active_bool,
+                torch.full((self.num_envs,), self.walking_knee_min_rad, device=self.device, dtype=torch.float32),
+                torch.full((self.num_envs,), self.standing_knee_min_rad, device=self.device, dtype=torch.float32),
+            )
+            knee_shortfall = torch.clamp(
+                min_knee_req.unsqueeze(1) - dof_pos_safe[:, self._knee_idx_tensor], min=0.0
+            )
+            p_knee_min_angle = torch.sum(torch.square(knee_shortfall), dim=1)
+        else:
+            p_knee_min_angle = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         safe_dt = max(1e-6, float(self.dt))
         dof_acc_act = _bound_finite((dof_vel_safe[:, act_idx] - last_dof_vel_safe[:, act_idx]) / safe_dt, _MAX_SAFE_DOF_ACC)
         p_joint_acc = torch.sum(torch.square(dof_acc_act), dim=1)
@@ -3005,6 +3032,8 @@ class UnitreeG1(VecEnv):
             + float(w.get("foot_slip", -0.25)) * p_foot_slip
             + float(w.get("soft_landing", -0.001)) * p_soft_landing
             + float(w.get("action_rate_l2", -0.05)) * p_action_rate
+            + float(w.get("raw_action_excess_l2", 0.0)) * p_raw_action_excess
+            + float(w.get("knee_min_angle_l2", 0.0)) * p_knee_min_angle
             + float(w.get("joint_acc_l2", -2.5e-7)) * p_joint_acc
             + float(w.get("joint_pos_limits", -10.0)) * p_joint_pos_limits
             + float(w.get("joint_torques_l2", -1.0e-5)) * p_joint_torques
@@ -3014,16 +3043,22 @@ class UnitreeG1(VecEnv):
         )
         raw_rew = step_reward * self.dt
         rew_nonfinite = ~torch.isfinite(raw_rew)
-        if bool(rew_nonfinite.any()):
-            bad_count = int(rew_nonfinite.sum().item())
-            self._log_physics_divergence(bad_count, reason="nonfinite_reward")
+        diverged_buf = getattr(
+            self,
+            "_physics_diverged_buf",
+            torch.zeros(self.num_envs, device=self.device, dtype=torch.bool),
+        )
+        rew_bad = rew_nonfinite | diverged_buf
+        if bool(rew_bad.any()):
+            if bool(rew_nonfinite.any()):
+                self._log_physics_divergence(int(rew_nonfinite.sum().item()), reason="nonfinite_reward")
             fallback_rew = float(w.get("termination_penalty", -200.0)) * self.dt
-            raw_rew = torch.where(rew_nonfinite, torch.full_like(raw_rew, fallback_rew), raw_rew)
+            raw_rew = torch.where(rew_bad, torch.full_like(raw_rew, fallback_rew), raw_rew)
             self.fall_down_buf = self.fall_down_buf | rew_nonfinite
-            self.reset_buf = self.reset_buf | rew_nonfinite
+            self.reset_buf = self.reset_buf | rew_bad
             self.extras["fall_down"] = self.fall_down_buf.clone()
-            prev_div = self.extras.get("physics_diverged", rew_nonfinite)
-            self.extras["physics_diverged"] = prev_div | rew_nonfinite
+            prev_div = self.extras.get("physics_diverged", rew_bad)
+            self.extras["physics_diverged"] = prev_div | rew_bad
         self.rew_buf = raw_rew
 
     def _check_termination(self) -> None:

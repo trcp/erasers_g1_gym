@@ -6,7 +6,7 @@ num_envs: 4096
 env_spacing: [2.5, 2.5]
 episode_length_s: 20.0
 sim_dt: 0.005
-sim_substeps: 1
+sim_substeps: 2
 rigid_iterations: 25
 enable_self_collision: true
 decimation: 4
@@ -25,8 +25,8 @@ genesis_logging_level: "warning"
 
 # 目標速度コマンド範囲・サンプリング確率（静止・前進・後退・横歩き・旋回・全方位の均衡混合）
 commands:
-  lin_vel_x: [-0.8, 2.0]
-  lin_vel_y: [-0.5, 0.5]
+  lin_vel_x: [-1.5, 2.0]
+  lin_vel_y: [-0.8, 0.8]
   ang_vel_yaw: [-1.57, 1.57]
   deadband_lin_vel_x: 0.15
   deadband_lin_vel_y: 0.08
@@ -39,13 +39,15 @@ commands:
   omni_prob: 0.12
   resampling_time_s: 8.0
 
-# 目標ベース高さコマンド設定（しゃがみ・立位連続遷移＋性能連動カリキュラム＋前傾深しゃがみ 0.32 m）
+# 目標ベース高さコマンド設定（しゃがみ・立位連続遷移＋性能連動カリキュラム＋前傾深しゃがみ 0.34 m）
 height_commands:
   enabled: true
-  base_height: [0.32, 0.78]
+  base_height: [0.34, 0.77]
   walk_min_height: 0.55
   deep_crouch_prob: 0.15
   nominal_prob: 0.20
+  standing_knee_min_rad: 0.22
+  walking_knee_min_rad: 0.08
   curriculum_start: 0.0
   curriculum_iters: 3000
   vel_weight_min_scale: 0.80
@@ -73,7 +75,7 @@ gait:
   walking_threshold: 0.1
   running_threshold: 1.5
   swing_height: 0.10
-  nominal_base_height: 0.78
+  nominal_base_height: 0.77
   nominal_feet_distance: 0.24
   feet_distance_range: [0.18, 0.30]
   arm_swing_amp: 0.25
@@ -161,7 +163,7 @@ rewards:
   track_angular_velocity: 1.5
   track_base_height: 1.5
   track_pelvis_pitch: 1.0
-  pose: 0.6
+  pose: 1.0
   foot_gait: 0.8
   alive: 0.1
   body_orientation_l2: -2.0
@@ -175,16 +177,18 @@ rewards:
   foot_slip: -0.25
   soft_landing: -0.001
   action_rate_l2: -0.05
+  raw_action_excess_l2: -0.10
   joint_acc_l2: -2.5e-7
-  joint_pos_limits: -2.0
+  joint_pos_limits: -10.0
   joint_torques_l2: -1.0e-5
-  base_height_l2: -5.0
+  base_height_l2: -2.5
+  knee_min_angle_l2: -6.0
   feet_distance: -2.5
   termination_penalty: -200.0
   max_contact_force: 450.0
   body_weight_n: 343.0
   # 速度領域別ガウス姿勢許容標準偏差
-  pose_std_standing: 0.05
+  pose_std_standing: 0.12
   pose_std_walking:
     hip_pitch: 0.5
     hip_roll: 0.15
