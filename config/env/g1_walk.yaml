@@ -112,20 +112,26 @@ rewards:
   pelvis_orientation_l2: -0.5
   body_ang_vel: -0.05
   stand_still: -1.0
+  stand_still_feet_l2: -1.0
+  feet_orientation_l2: -2.0
   upper_body_deviation_l2: -2.0
   arm_pitch_swing_tracking_l2: -0.5
   torque_saturation_l2: -0.5
   foot_clearance: -1.0
   foot_slip: -0.25
-  soft_landing: -0.001
+  soft_landing: -0.015
+  feet_contact_forces_l2: -1.5e-4
+  landing_vel_l2: -4.0
   action_rate_l2: -0.05
+  raw_action_excess_l2: -0.10
+  target_limit_excess_l2: -0.5
   joint_acc_l2: -2.5e-7
   joint_pos_limits: -10.0
   joint_torques_l2: -1.0e-5
   base_height_l2: -2.0
   feet_distance: -0.5
   termination_penalty: -200.0
-  max_contact_force: 450.0
+  max_contact_force: 420.0
   body_weight_n: 343.0
   # 速度領域別ガウス姿勢許容標準偏差
   pose_std_standing: 0.05

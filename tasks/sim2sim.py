@@ -201,13 +201,18 @@ def _run_teleop_glfw(
         "right": glfw.KEY_RIGHT,
     }
 
+    show_overlay = record_path is None
+
     def on_key(_win: Any, key: int, _scancode: int, action: int, _mods: int) -> None:
+        nonlocal show_overlay
         if action != glfw.PRESS:
             return
         if key == glfw.KEY_P:
             teleop.toggle_policy()
         elif key == glfw.KEY_I:
             teleop.reset_pose()
+        elif key == glfw.KEY_H:
+            show_overlay = not show_overlay
         elif key == glfw.KEY_X:
             teleop.trigger_emergency_stop()
         elif key in (glfw.KEY_7, glfw.KEY_8, glfw.KEY_9, glfw.KEY_KP_7, glfw.KEY_KP_8, glfw.KEY_KP_9):
@@ -388,14 +393,15 @@ def _run_teleop_glfw(
                 f"{pitch_str}\n"
                 "U/J/I: Height | Left/Right/T/G/Y: Pitch | Up: Reset All"
             )
-            mujoco.mjr_overlay(
-                mujoco.mjtFont.mjFONT_NORMAL,
-                mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                viewport,
-                left_col,
-                right_col,
-                ctx,
-            )
+            if show_overlay:
+                mujoco.mjr_overlay(
+                    mujoco.mjtFont.mjFONT_NORMAL,
+                    mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                    viewport,
+                    left_col,
+                    right_col,
+                    ctx,
+                )
 
             if writer is not None and fb_w > 0 and fb_h > 0:
                 rgb = np.empty((fb_h, fb_w, 3), dtype=np.uint8)

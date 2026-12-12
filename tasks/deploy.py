@@ -45,10 +45,15 @@ from unitree_sdk2py.utils.crc import CRC
 
 from gym_modules.sim2sim_policy import (
     _resolve_joint_param_array,
+    compute_g1_deep_min_pitch,
+    compute_g1_gait_clock,
+    compute_g1_kneel_ref_dof_pos_np,
     get_gravity_orientation_np,
     load_actor_policy,
     quat_rotate_inverse_np,
     quat_to_rpy_np,
+    step_kneel_ref_slew,
+    update_g1_kneel_latch,
 )
 
 TOPIC_LOWCMD = "rt/lowcmd"
@@ -705,6 +710,18 @@ class G1RealDeployer:
         self.height_min = float(h_range[0])
         self.height_max = float(h_range[1])
         self.walk_min_height = float(height_cfg.get("walk_min_height", self.height_min))
+        self.kneel_enabled = bool(height_cfg.get("kneel_enabled", False))
+        self.kneel_threshold_height = float(height_cfg.get("kneel_threshold_height", min(self.walk_min_height, 0.35)))
+        self.kneel_exit_hysteresis = float(height_cfg.get("kneel_exit_hysteresis", 0.02))
+        self.kneel_knee_height_offset = float(height_cfg.get("kneel_knee_height_offset", 0.066))
+        self.kneel_ref_slew_rate = float(height_cfg.get("kneel_ref_slew_rate", 2.5))
+        self.kneel_pitch_blend_height = float(
+            pitch_cfg.get("kneel_pitch_blend_height", max(self.height_min, self.kneel_threshold_height - 0.03))
+        )
+        self.kneel_min_pitch_start = float(pitch_cfg.get("kneel_min_pitch_start", 0.26))
+        self.kneel_min_pitch_end = float(pitch_cfg.get("kneel_min_pitch_end", 0.14))
+        self.kneel_side: float = 1.0
+        self._is_kneeling_latched: bool = False
         self.height_goal = self.nominal_base_height
         self.height_cmd = self.nominal_base_height
 
@@ -718,6 +735,7 @@ class G1RealDeployer:
             [float(default_angles.get(name, 0.0)) for name in self.joint_names],
             dtype=np.float64,
         )
+        self._curr_ref_dof_pos = self.default_dof_pos.copy()
         self.kp = (
             _resolve_joint_param_array(
                 self.joint_names,
@@ -1123,26 +1141,28 @@ class G1RealDeployer:
         """実機センサ値から 1 フレーム Actor 観測ベクトルを構築する．"""
         projected_gravity = get_gravity_orientation_np(base_quat)
         cmd = np.asarray(command, dtype=np.float64).reshape(3)
-        if float(np.linalg.norm(cmd)) < 1e-3:
-            clock = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64)
-        else:
-            clock = np.array(
-                [
-                    math.sin(self.gait_phase),
-                    math.cos(self.gait_phase),
-                    math.sin(self.gait_phase + math.pi),
-                    math.cos(self.gait_phase + math.pi),
-                ],
-                dtype=np.float64,
-            )
+        h_val = self.height_cmd if target_height is None else float(target_height)
+        p_val = self.pitch_cmd if target_pitch is None else float(target_pitch)
+        self._is_kneeling_latched = update_g1_kneel_latch(
+            self._is_kneeling_latched,
+            h_val,
+            enable_height_cmd=self.enable_height_cmd,
+            kneel_enabled=self.kneel_enabled,
+            kneel_threshold_height=self.kneel_threshold_height,
+            kneel_exit_hysteresis=self.kneel_exit_hysteresis,
+        )
+        clock = compute_g1_gait_clock(
+            cmd,
+            self.gait_phase,
+            is_kneeling=self._is_kneeling_latched,
+            kneel_side=self.kneel_side,
+        )
 
         act_idx = self.policy_action_indices
         parts = [cmd * self.cmd_scale]
         if self.enable_height_cmd:
-            h_val = self.height_cmd if target_height is None else float(target_height)
             parts.append(np.array([h_val - self.nominal_base_height], dtype=np.float64))
         if self.enable_pitch_cmd:
-            p_val = self.pitch_cmd if target_pitch is None else float(target_pitch)
             parts.append(np.array([p_val], dtype=np.float64))
         parts.extend(
             [
@@ -1251,6 +1271,9 @@ class G1RealDeployer:
                 if not gc.isenabled():
                     gc.enable()
         self.state = new_state
+        if new_state != DeployState.RUNNING_POLICY:
+            self._is_kneeling_latched = False
+            self._curr_ref_dof_pos = self.default_dof_pos.copy()
         return enter_mono
 
     def run(self) -> int:
@@ -1454,18 +1477,19 @@ class G1RealDeployer:
 
                     self.step_arm_sdk_state(now_state_mono, self.control_dt)
                     if self.enable_pitch_cmd:
-                        if self.enable_height_cmd and self.walk_min_height > self.height_min + 1e-4:
-                            deep_alpha = min(
-                                1.0,
-                                max(
-                                    0.0,
-                                    (self.walk_min_height - self.height_cmd)
-                                    / max(1e-3, self.walk_min_height - self.height_min),
-                                ),
-                            )
-                            min_req_pitch = self.deep_min_pitch * deep_alpha if deep_alpha > 1e-6 else self.pitch_min
-                        else:
-                            min_req_pitch = self.pitch_min
+                        min_deep = compute_g1_deep_min_pitch(
+                            float(self.height_cmd),
+                            enable_height_cmd=self.enable_height_cmd,
+                            walk_min_height=self.walk_min_height,
+                            height_min=self.height_min,
+                            deep_min_pitch=self.deep_min_pitch,
+                            kneel_enabled=self.kneel_enabled,
+                            kneel_threshold_height=self.kneel_threshold_height,
+                            kneel_pitch_blend_height=self.kneel_pitch_blend_height,
+                            kneel_min_pitch_start=self.kneel_min_pitch_start,
+                            kneel_min_pitch_end=self.kneel_min_pitch_end,
+                        )
+                        min_req_pitch = min_deep if min_deep > 1e-6 else self.pitch_min
                         if not self.dry_run_lo and not self._arm_sdk_driving_pitch:
                             self.pitch_goal, self.pitch_cmd = self.remote_parser.step_pitch_command(
                                 remote,
@@ -1515,10 +1539,38 @@ class G1RealDeployer:
                     raw_action_log = raw_action.copy()
                     clipped_action = np.clip(raw_action, -10.0, 10.0)
                     self.last_actions = clipped_action
+                    self._is_kneeling_latched = update_g1_kneel_latch(
+                        self._is_kneeling_latched,
+                        self.height_cmd,
+                        enable_height_cmd=self.enable_height_cmd,
+                        kneel_enabled=self.kneel_enabled,
+                        kneel_threshold_height=self.kneel_threshold_height,
+                        kneel_exit_hysteresis=self.kneel_exit_hysteresis,
+                    )
+                    target_ref = (
+                        compute_g1_kneel_ref_dof_pos_np(
+                            self.default_dof_pos,
+                            self.joint_names,
+                            self.height_cmd,
+                            self.pitch_cmd,
+                            kneel_side=self.kneel_side,
+                            kneel_threshold_height=self.kneel_threshold_height,
+                            height_min=self.height_min,
+                            knee_height_offset=self.kneel_knee_height_offset,
+                        )
+                        if self._is_kneeling_latched
+                        else self.default_dof_pos
+                    )
+                    self._curr_ref_dof_pos = step_kneel_ref_slew(
+                        self._curr_ref_dof_pos,
+                        target_ref,
+                        self.kneel_ref_slew_rate,
+                        self.control_dt,
+                    )
                     target_q = self.default_dof_pos.copy()
                     act_idx = self.policy_action_indices
                     target_q[act_idx] = (
-                        self.default_dof_pos[act_idx] + self.action_scales[act_idx] * clipped_action
+                        self._curr_ref_dof_pos[act_idx] + self.action_scales[act_idx] * clipped_action
                     )
                     target_q = np.clip(target_q, self.dof_lower, self.dof_upper)
                     target_q = self.apply_arm_sdk_upper_blend(target_q)
@@ -1526,7 +1578,7 @@ class G1RealDeployer:
                     self.target_dof_pos = target_q
                     self._publish_cmd(self.pack_motor_cmd(target_q, self.kp, self.kd, active=True))
 
-                    if float(np.linalg.norm(cmd_vel)) >= 1e-3:
+                    if float(np.linalg.norm(cmd_vel)) >= 1e-3 and not self._is_kneeling_latched:
                         phase_dt = (
                             min(max(loop_dt, 0.5 * self.control_dt), 2.5 * self.control_dt)
                             if policy_steps > 0

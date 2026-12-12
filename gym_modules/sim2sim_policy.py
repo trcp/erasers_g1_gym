@@ -44,6 +44,211 @@ def get_gravity_orientation_np(q: np.ndarray) -> np.ndarray:
     return np.array([gx, gy, gz], dtype=np.float64)
 
 
+# Unitree G1 片膝立ち参照計算用の実機機構定数（g1_23dof / g1_29dof 共通 [m]）
+_G1_HIP_Z_REL: float = -0.10270
+_G1_THIGH_LEN: float = 0.33660
+_G1_SHIN_LEN: float = 0.30001
+_G1_SOLE_Z_OFF: float = 0.05256
+_G1_KNEEL_LEG_JOINTS: tuple[str, ...] = (
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
+)
+
+
+def compute_g1_deep_min_pitch(
+    target_height: float,
+    *,
+    enable_height_cmd: bool,
+    walk_min_height: float,
+    height_min: float,
+    deep_min_pitch: float,
+    kneel_enabled: bool = False,
+    kneel_threshold_height: float = 0.35,
+    kneel_pitch_blend_height: float = 0.32,
+    kneel_min_pitch_start: float = 0.26,
+    kneel_min_pitch_end: float = 0.14,
+) -> float:
+    """深しゃがみ域および片膝立ち域で要求される区分線形最小前傾ピッチ角 [rad] を返す．"""
+    if not (enable_height_cmd and walk_min_height > height_min + 1e-4):
+        return 0.0
+    h = float(target_height)
+    if kneel_enabled and kneel_threshold_height > height_min + 1e-4:
+        if h >= kneel_threshold_height:
+            span = max(1e-3, walk_min_height - kneel_threshold_height)
+            alpha = min(1.0, max(0.0, (walk_min_height - h) / span))
+            return float(deep_min_pitch) * alpha
+        blend_h = min(kneel_threshold_height - 1e-3, float(kneel_pitch_blend_height))
+        if h >= blend_h:
+            span = max(1e-3, kneel_threshold_height - blend_h)
+            alpha = min(1.0, max(0.0, (kneel_threshold_height - h) / span))
+            return float(deep_min_pitch) + (float(kneel_min_pitch_start) - float(deep_min_pitch)) * alpha
+        low_span = max(1e-3, blend_h - height_min)
+        alpha = min(1.0, max(0.0, (blend_h - h) / low_span))
+        return float(kneel_min_pitch_start) + (float(kneel_min_pitch_end) - float(kneel_min_pitch_start)) * alpha
+
+    deep_alpha = min(1.0, max(0.0, (walk_min_height - h) / max(1e-3, walk_min_height - height_min)))
+    return float(deep_min_pitch) * deep_alpha
+
+
+def update_g1_kneel_latch(
+    prev_latched: bool,
+    target_height: float,
+    *,
+    enable_height_cmd: bool,
+    kneel_enabled: bool,
+    kneel_threshold_height: float,
+    kneel_exit_hysteresis: float = 0.02,
+) -> bool:
+    """片膝立ち突入／離脱ヒステリシス状態を更新する．"""
+    if not (enable_height_cmd and kneel_enabled):
+        return False
+    h = float(target_height)
+    if h < float(kneel_threshold_height):
+        return True
+    if prev_latched and h < (float(kneel_threshold_height) + max(0.0, float(kneel_exit_hysteresis))):
+        return True
+    return False
+
+
+def compute_g1_gait_clock(
+    command: np.ndarray,
+    gait_phase: float,
+    *,
+    is_kneeling: bool = False,
+    kneel_side: float = 1.0,
+) -> np.ndarray:
+    """歩行・静止・片膝立ち共通の 4 次元クロック観測ベクトル [sin_l, cos_l, sin_r, cos_r] を返す．"""
+    if is_kneeling:
+        cos_l = 1.0 if kneel_side >= 0.0 else -1.0
+        return np.array([0.0, cos_l, 0.0, -cos_l], dtype=np.float64)
+    cmd = np.asarray(command, dtype=np.float64).reshape(3)
+    if float(np.linalg.norm(cmd)) < 1e-3:
+        return np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+    return np.array(
+        [
+            math.sin(gait_phase),
+            math.cos(gait_phase),
+            math.sin(gait_phase + math.pi),
+            math.cos(gait_phase + math.pi),
+        ],
+        dtype=np.float64,
+    )
+
+
+def step_kneel_ref_slew(
+    curr_ref: np.ndarray,
+    target_ref: np.ndarray,
+    slew_rate: float,
+    dt: float,
+) -> np.ndarray:
+    """片膝立ち遷移時の基準関節参照角を最大変化率 slew_rate [rad/s] で滑らかに補間する．"""
+    if slew_rate <= 0.0:
+        return np.array(target_ref, dtype=np.float64, copy=True)
+    max_step = float(slew_rate) * max(0.0, float(dt))
+    delta = np.clip(target_ref - curr_ref, -max_step, max_step)
+    return curr_ref + delta
+
+
+def compute_g1_kneel_ref_dof_pos_np(
+    default_dof_pos: np.ndarray,
+    joint_names: list[str] | tuple[str, ...],
+    target_height: float,
+    target_pitch: float,
+    *,
+    kneel_side: float = 1.0,
+    kneel_threshold_height: float = 0.35,
+    height_min: float = 0.27,
+    knee_height_offset: float = 0.066,
+) -> np.ndarray:
+    """学習環境 `_solve_g1_kneel_leg_angles` と等価な NumPy 版片膝立ち参照関節角 [num_dofs] を返す．"""
+    ref = np.array(default_dof_pos, dtype=np.float64, copy=True)
+    name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
+    if not all(j in name_to_idx for j in _G1_KNEEL_LEG_JOINTS):
+        return ref
+
+    side = 1.0 if kneel_side >= 0.0 else -1.0
+    span = max(1e-3, float(kneel_threshold_height) - float(height_min))
+    alpha = min(1.0, max(0.0, (float(kneel_threshold_height) - float(target_height)) / span))
+    theta_p = min(0.58, max(0.12, float(target_pitch)))
+    sin_tp, cos_tp = math.sin(theta_p), math.cos(theta_p)
+    x_hip = _G1_HIP_Z_REL * sin_tp
+    z_hip = float(target_height) + _G1_HIP_Z_REL * cos_tp
+
+    dx_f = 0.185 + 0.015 * alpha
+    dy_f_shift = -0.038 * side
+    dx_rel = dx_f - x_hip
+    dz_rel = _G1_SOLE_Z_OFF - z_hip
+
+    bf = math.atan2(dy_f_shift, max(0.12, math.hypot(dx_rel, dz_rel)))
+    dz_rot = dz_rel / max(0.70, math.cos(bf))
+    r_max = _G1_THIGH_LEN + _G1_SHIN_LEN - 5.0e-3
+    r_min = abs(_G1_THIGH_LEN - _G1_SHIN_LEN) + 5.0e-3
+    r = min(r_max, max(r_min, math.hypot(dx_rel, dz_rot)))
+    r2 = r * r
+
+    alpha_leg = math.atan2(-dx_rel, -dz_rot)
+    cos_b1 = min(1.0, max(-1.0, (_G1_THIGH_LEN**2 + r2 - _G1_SHIN_LEN**2) / (2.0 * _G1_THIGH_LEN * r)))
+    b1 = math.acos(cos_b1)
+    cos_kn = min(1.0, max(-1.0, (_G1_THIGH_LEN**2 + _G1_SHIN_LEN**2 - r2) / (2.0 * _G1_THIGH_LEN * _G1_SHIN_LEN)))
+    kn_f = math.pi - math.acos(cos_kn)
+    phi1_f = alpha_leg - b1
+    phi2_f = phi1_f + kn_f
+
+    c_bf, s_bf = math.cos(bf), math.sin(bf)
+    c_p1, s_p1 = math.cos(phi1_f), math.sin(phi1_f)
+    c0_2, c2_2 = s_p1, c_bf * c_p1
+    r02 = cos_tp * c0_2 - sin_tp * c2_2
+    r12 = -s_bf * c_p1
+    r22 = sin_tp * c0_2 + cos_tp * c2_2
+    hr_f = math.asin(min(0.999, max(-0.999, -r12)))
+    hp_f = math.atan2(r02, r22)
+    hy_f = math.atan2(s_bf * s_p1, c_bf)
+    ap_f = -phi2_f
+    ar_f = -bf
+
+    dy_r_shift = 0.02 * side
+    br = math.asin(min(0.5, max(-0.5, dy_r_shift / _G1_THIGH_LEN)))
+    c_br, s_br = math.cos(br), math.sin(br)
+    cos_phi1_r = min(0.999, max(-0.999, -(float(knee_height_offset) - z_hip) / (_G1_THIGH_LEN * c_br)))
+    phi1_r = math.acos(cos_phi1_r)
+    c_pr, s_pr = math.cos(phi1_r), math.sin(phi1_r)
+    cr0_2, cr2_2 = s_pr, c_br * c_pr
+    rr02 = cos_tp * cr0_2 - sin_tp * cr2_2
+    rr12 = -s_br * c_pr
+    rr22 = sin_tp * cr0_2 + cos_tp * cr2_2
+    hr_r = math.asin(min(0.999, max(-0.999, -rr12)))
+    hp_r = math.atan2(rr02, rr22)
+    hy_r = math.atan2(s_br * s_pr, c_br)
+    phi_shin_r = 1.76
+    kn_r = min(2.60, max(0.35, phi_shin_r - phi1_r))
+    phi_shin_eff = phi1_r + kn_r
+    z_ap_r = float(knee_height_offset) - 0.30001 * math.cos(phi_shin_eff)
+    rhs_toe = min(0.999, max(-0.999, (z_ap_r - 0.005) / 0.12908))
+    # 閉形式 Root 1（底屈側つま先接地：膝・足先同時接地かつ足首中立 ap_r ≈ -0.138 rad）
+    ap_raw = (math.pi - math.asin(rhs_toe)) - 0.3773 - phi_shin_eff
+    ap_r = min(0.45, max(-0.80, math.atan2(math.sin(ap_raw), math.cos(ap_raw))))
+    ar_r = 0.0
+
+    front = (hp_f, hr_f, hy_f, kn_f, ap_f, ar_f)
+    rear = (hp_r, hr_r, hy_r, kn_r, ap_r, ar_r)
+    left_vals, right_vals = (front, rear) if side >= 0.0 else (rear, front)
+    for jname, val in zip(_G1_KNEEL_LEG_JOINTS[:6], left_vals):
+        ref[name_to_idx[jname]] = val
+    for jname, val in zip(_G1_KNEEL_LEG_JOINTS[6:], right_vals):
+        ref[name_to_idx[jname]] = val
+    return ref
+
+
 def quat_to_rpy_np(q: np.ndarray) -> np.ndarray:
     """クォータニオン [w, x, y, z] をロール・ピッチ・ヨー角 [rad] に変換する．"""
     w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
@@ -209,10 +414,22 @@ class G1Sim2SimController:
         h_range = height_cfg.get("base_height", [0.55, 0.78])
         self.height_range = (float(h_range[0]), float(h_range[1]))
         self.walk_min_height = float(height_cfg.get("walk_min_height", self.height_range[0]))
+        self.kneel_enabled = bool(height_cfg.get("kneel_enabled", False))
+        self.kneel_threshold_height = float(height_cfg.get("kneel_threshold_height", min(self.walk_min_height, 0.35)))
+        self.kneel_exit_hysteresis = float(height_cfg.get("kneel_exit_hysteresis", 0.02))
+        self.kneel_knee_height_offset = float(height_cfg.get("kneel_knee_height_offset", 0.066))
+        self.kneel_ref_slew_rate = float(height_cfg.get("kneel_ref_slew_rate", 2.5))
+        self.kneel_side: float = 1.0
+        self._is_kneeling_latched: bool = False
         self.target_height = self.nominal_base_height
         p_range = pitch_cfg.get("pelvis_pitch", [-0.25, 0.61])
         self.pitch_range: tuple[float, float] = (float(p_range[0]), float(p_range[1]))
         self.deep_min_pitch = float(pitch_cfg.get("deep_min_pitch", 0.55))
+        self.kneel_pitch_blend_height = float(
+            pitch_cfg.get("kneel_pitch_blend_height", max(self.height_range[0], self.kneel_threshold_height - 0.03))
+        )
+        self.kneel_min_pitch_start = float(pitch_cfg.get("kneel_min_pitch_start", 0.26))
+        self.kneel_min_pitch_end = float(pitch_cfg.get("kneel_min_pitch_end", 0.14))
         self.target_pitch = 0.0
 
         self.single_obs_dim = 0
@@ -271,6 +488,7 @@ class G1Sim2SimController:
         # 状態バッファ
         self.last_actions = np.zeros(self.num_actions, dtype=np.float64)
         self.target_dof_pos = self.default_dof_pos.copy()
+        self._curr_ref_dof_pos = self.default_dof_pos.copy()
         self.gait_phase = 0.0
 
     def _recompute_obs_dims(self) -> None:
@@ -283,14 +501,19 @@ class G1Sim2SimController:
         self.obs_history = np.zeros((self.history_len, self.single_obs_dim), dtype=np.float32)
 
     def compute_deep_min_pitch(self, target_height: float) -> float:
-        """深しゃがみ域（< walk_min_height）で要求される最小前傾ピッチ [rad] を返す．"""
-        if not (self.enable_height_cmd and self.walk_min_height > self.height_range[0] + 1e-4):
-            return 0.0
-        deep_alpha = min(
-            1.0,
-            max(0.0, (self.walk_min_height - float(target_height)) / max(1e-3, self.walk_min_height - self.height_range[0])),
+        """深しゃがみ域・片膝立ち域で要求される最小前傾ピッチ [rad] を返す．"""
+        return compute_g1_deep_min_pitch(
+            target_height,
+            enable_height_cmd=self.enable_height_cmd,
+            walk_min_height=self.walk_min_height,
+            height_min=self.height_range[0],
+            deep_min_pitch=self.deep_min_pitch,
+            kneel_enabled=self.kneel_enabled,
+            kneel_threshold_height=self.kneel_threshold_height,
+            kneel_pitch_blend_height=self.kneel_pitch_blend_height,
+            kneel_min_pitch_start=self.kneel_min_pitch_start,
+            kneel_min_pitch_end=self.kneel_min_pitch_end,
         )
-        return self.deep_min_pitch * deep_alpha
 
     def configure_for_policy_dims(self, in_dim: int, out_dim: int | None = None) -> None:
         """チェックポイント入出力次元に応じて制御対象（full/lower）・上半身観測・高さ/ピッチ指令有無・線形速度有無を自動整合する．"""
@@ -390,7 +613,10 @@ class G1Sim2SimController:
 
         self.last_actions.fill(0.0)
         self.target_dof_pos[:] = self.default_dof_pos
+        self._curr_ref_dof_pos = self.default_dof_pos.copy()
         self.gait_phase = 0.0
+        self._is_kneeling_latched = False
+        self.kneel_side = 1.0
         self.target_height = self.nominal_base_height if target_height is None else float(target_height)
         self.target_pitch = 0.0 if target_pitch is None else float(target_pitch)
         single_obs = self.compute_single_obs(
@@ -450,22 +676,27 @@ class G1Sim2SimController:
         default_act = self.default_dof_pos[act_idx]
 
         cmd = np.asarray(command, dtype=np.float64).reshape(3)
-        is_standing = float(np.linalg.norm(cmd)) < 1e-3
-        if is_standing:
-            clock = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64)
-        else:
-            sin_l = math.sin(self.gait_phase)
-            cos_l = math.cos(self.gait_phase)
-            sin_r = math.sin(self.gait_phase + math.pi)
-            cos_r = math.cos(self.gait_phase + math.pi)
-            clock = np.array([sin_l, cos_l, sin_r, cos_r], dtype=np.float64)
+        h_val = self.target_height if target_height is None else float(target_height)
+        p_val = self.target_pitch if target_pitch is None else float(target_pitch)
+        self._is_kneeling_latched = update_g1_kneel_latch(
+            self._is_kneeling_latched,
+            h_val,
+            enable_height_cmd=self.enable_height_cmd,
+            kneel_enabled=self.kneel_enabled,
+            kneel_threshold_height=self.kneel_threshold_height,
+            kneel_exit_hysteresis=self.kneel_exit_hysteresis,
+        )
+        clock = compute_g1_gait_clock(
+            cmd,
+            self.gait_phase,
+            is_kneeling=self._is_kneeling_latched,
+            kneel_side=self.kneel_side,
+        )
 
         parts = [cmd * self.cmd_scale]
         if self.enable_height_cmd:
-            h_val = self.target_height if target_height is None else float(target_height)
             parts.append(np.array([h_val - self.nominal_base_height], dtype=np.float64))
         if self.enable_pitch_cmd:
-            p_val = self.target_pitch if target_pitch is None else float(target_pitch)
             parts.append(np.array([p_val], dtype=np.float64))
         parts.extend(
             [
@@ -503,19 +734,47 @@ class G1Sim2SimController:
             self.target_height = float(target_height)
         if target_pitch is not None:
             self.target_pitch = float(target_pitch)
+        self._is_kneeling_latched = update_g1_kneel_latch(
+            self._is_kneeling_latched,
+            self.target_height,
+            enable_height_cmd=self.enable_height_cmd,
+            kneel_enabled=self.kneel_enabled,
+            kneel_threshold_height=self.kneel_threshold_height,
+            kneel_exit_hysteresis=self.kneel_exit_hysteresis,
+        )
         obs_flat = torch.from_numpy(self.obs_history.reshape(1, -1)).to(device=device, dtype=torch.float32)
         with torch.no_grad():
             raw_action = policy(obs_flat).squeeze(0).detach().cpu().numpy().astype(np.float64)
 
         clipped_action = np.clip(raw_action, -10.0, 10.0)
         self.last_actions = clipped_action
+        target_ref = (
+            compute_g1_kneel_ref_dof_pos_np(
+                self.default_dof_pos,
+                self.joint_names,
+                self.target_height,
+                self.target_pitch,
+                kneel_side=self.kneel_side,
+                kneel_threshold_height=self.kneel_threshold_height,
+                height_min=self.height_range[0],
+                knee_height_offset=self.kneel_knee_height_offset,
+            )
+            if self._is_kneeling_latched
+            else self.default_dof_pos
+        )
+        self._curr_ref_dof_pos = step_kneel_ref_slew(
+            self._curr_ref_dof_pos,
+            target_ref,
+            self.kneel_ref_slew_rate,
+            control_dt,
+        )
         target = self.default_dof_pos.copy()
         act_idx = self.action_indices
-        target[act_idx] = self.default_dof_pos[act_idx] + self.action_scales[act_idx] * clipped_action
+        target[act_idx] = self._curr_ref_dof_pos[act_idx] + self.action_scales[act_idx] * clipped_action
         self.target_dof_pos = np.clip(target, self._dof_lower, self._dof_upper)
 
         cmd_norm = float(np.linalg.norm(np.asarray(command, dtype=np.float64).reshape(3)))
-        if cmd_norm >= 1e-3:
+        if cmd_norm >= 1e-3 and not self._is_kneeling_latched:
             self.gait_phase = (self.gait_phase + 2.0 * math.pi * self.gait_freq * control_dt) % (2.0 * math.pi)
         else:
             self.gait_phase = 0.0
@@ -644,6 +903,11 @@ class TeleopCommandState:
     pitch_min: float = -0.25
     pitch_max: float = 0.61
     deep_min_pitch: float = 0.55
+    kneel_enabled: bool = False
+    kneel_threshold_height: float = 0.35
+    kneel_pitch_blend_height: float = 0.32
+    kneel_min_pitch_start: float = 0.26
+    kneel_min_pitch_end: float = 0.14
     pitch_rate: float = 0.50
     target_pitch_goal: float = 0.0
     target_pitch: float = 0.0
@@ -734,6 +998,11 @@ class TeleopCommandState:
             pitch_min=float(p_range[0]),
             pitch_max=float(p_range[1]),
             deep_min_pitch=float(pitch_cfg.get("deep_min_pitch", 0.55)),
+            kneel_enabled=bool(height_cfg.get("kneel_enabled", False)),
+            kneel_threshold_height=float(height_cfg.get("kneel_threshold_height", min(walk_min_h, 0.35))),
+            kneel_pitch_blend_height=float(pitch_cfg.get("kneel_pitch_blend_height", max(h_min, 0.32))),
+            kneel_min_pitch_start=float(pitch_cfg.get("kneel_min_pitch_start", 0.26)),
+            kneel_min_pitch_end=float(pitch_cfg.get("kneel_min_pitch_end", 0.14)),
             policy_active=policy_active,
             emergency_stop=emergency_stop,
         )
@@ -811,18 +1080,19 @@ class TeleopCommandState:
             elif pitch_down and not pitch_up:
                 self.target_pitch_goal = max(self.pitch_min, self.target_pitch_goal - self.pitch_rate * dt_pos)
 
-            if self.enable_height_cmd and self.walk_min_height > self.height_min + 1e-4:
-                deep_alpha = min(
-                    1.0,
-                    max(
-                        0.0,
-                        (self.walk_min_height - float(self.target_height))
-                        / max(1e-3, self.walk_min_height - self.height_min),
-                    ),
-                )
-                min_req_pitch = self.deep_min_pitch * deep_alpha if deep_alpha > 1e-6 else self.pitch_min
-            else:
-                min_req_pitch = self.pitch_min
+            min_deep = compute_g1_deep_min_pitch(
+                float(self.target_height),
+                enable_height_cmd=self.enable_height_cmd,
+                walk_min_height=self.walk_min_height,
+                height_min=self.height_min,
+                deep_min_pitch=self.deep_min_pitch,
+                kneel_enabled=self.kneel_enabled,
+                kneel_threshold_height=self.kneel_threshold_height,
+                kneel_pitch_blend_height=self.kneel_pitch_blend_height,
+                kneel_min_pitch_start=self.kneel_min_pitch_start,
+                kneel_min_pitch_end=self.kneel_min_pitch_end,
+            )
+            min_req_pitch = min_deep if min_deep > 1e-6 else self.pitch_min
             eff_p_goal = min(self.pitch_max, max(self.pitch_min, max(self.target_pitch_goal, min_req_pitch)))
             max_p_step = max(0.0, self.pitch_rate * dt_pos)
             p_diff = eff_p_goal - self.target_pitch

@@ -39,10 +39,10 @@ commands:
   omni_prob: 0.12
   resampling_time_s: 8.0
 
-# 目標ベース高さコマンド設定（しゃがみ・立位連続遷移＋性能連動カリキュラム＋前傾深しゃがみ 0.34 m）
+# 目標ベース高さコマンド設定（しゃがみ・片膝立ち連続遷移＋性能連動カリキュラム＋最低 0.27 m）
 height_commands:
   enabled: true
-  base_height: [0.34, 0.77]
+  base_height: [0.27, 0.77]
   walk_min_height: 0.55
   deep_crouch_prob: 0.15
   nominal_prob: 0.20
@@ -55,12 +55,25 @@ height_commands:
   squat_pose_std_threshold: 0.05
   squat_pose_std_min: 1.8
   squat_hip_align_std_min: 0.25
+  kneel_enabled: true
+  kneel_threshold_height: 0.35
+  kneel_exit_hysteresis: 0.02
+  kneel_prob: 0.15
+  kneel_pose_std_sagittal: 0.40
+  kneel_pose_std_lateral: 0.18
+  kneel_nominal_feet_distance: 0.182
+  kneel_min_feet_distance: 0.14
+  kneel_knee_height_offset: 0.066
+  kneel_ref_slew_rate: 2.5
 
-# 目標骨盤ピッチコマンド設定（g1_23dof / g1_29dof 共通胴体前後傾制御）
+# 目標骨盤ピッチコマンド設定（g1_23dof / g1_29dof 共通胴体前後傾＋片膝立ち区分線形制御）
 pitch_commands:
   enabled: true
   pelvis_pitch: [-0.25, 0.61]
   deep_min_pitch: 0.55
+  kneel_pitch_blend_height: 0.32
+  kneel_min_pitch_start: 0.26
+  kneel_min_pitch_end: 0.14
   nominal_prob: 0.25
   curriculum_start: 0.0
   curriculum_iters: 3000
@@ -170,22 +183,33 @@ rewards:
   pelvis_orientation_l2: -0.5
   body_ang_vel: -0.05
   stand_still: -1.0
+  stand_still_feet_l2: -1.0
+  feet_orientation_l2: -2.0
   upper_body_deviation_l2: 0.0
   arm_pitch_swing_tracking_l2: 0.0
   torque_saturation_l2: -0.5
   foot_clearance: -1.0
   foot_slip: -0.25
-  soft_landing: -0.001
+  soft_landing: -0.015
+  feet_contact_forces_l2: -1.5e-4
+  landing_vel_l2: -4.0
   action_rate_l2: -0.05
   raw_action_excess_l2: -0.10
+  target_limit_excess_l2: -0.5
   joint_acc_l2: -2.5e-7
   joint_pos_limits: -10.0
   joint_torques_l2: -1.0e-5
   base_height_l2: -2.5
   knee_min_angle_l2: -6.0
   feet_distance: -2.5
+  kneel_contact: 0.4
+  undesired_knee_contact: -3.0
+  knee_soft_landing: -0.015
+  knee_landing_vel_l2: -4.0
+  knee_contact_forces_l2: -2.0e-4
   termination_penalty: -200.0
-  max_contact_force: 450.0
+  max_contact_force: 420.0
+  max_knee_contact_force: 260.0
   body_weight_n: 343.0
   # 速度領域別ガウス姿勢許容標準偏差
   pose_std_standing: 0.12
@@ -224,10 +248,10 @@ rewards:
     wrist_pitch: 0.08
     wrist_yaw: 0.08
 
-# 終了条件設定（前傾深しゃがみ下限 0.32 m および上半身独立動作許容のため骨盤基準判定）
+# 終了条件設定（片膝立ち下限 0.27 m の過渡沈み込み許容＋骨盤基準傾斜判定）
 termination:
   check_torso_tilt: false
-  min_base_height: 0.20
+  min_base_height: 0.15
   max_roll: 0.75
   max_pitch: 0.75
   abs_max_pitch: 1.22

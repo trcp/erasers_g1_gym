@@ -19,6 +19,173 @@ from tensordict import TensorDict
 from gym_modules.env.terrain import TerrainGenerator
 from gym_modules.file_path_solver import mjcf_path_solver, urdf_path_solver
 
+_DEFAULT_KNEEL_LEG_JOINTS: tuple[str, ...] = (
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
+)
+
+# Unitree G1 下肢機構定数（g1_23dof.xml / g1_29dof.xml 共通実測値 [m]）
+_G1_HIP_Z_REL: float = -0.10270
+_G1_THIGH_LEN: float = 0.33660
+_G1_SHIN_LEN: float = 0.30001
+_G1_SOLE_Z_OFF: float = 0.05256
+
+
+def _solve_g1_kneel_leg_angles(
+    heights: torch.Tensor,
+    pitches: torch.Tensor,
+    kneel_side: torch.Tensor,
+    kneel_threshold_height: float,
+    height_min: float,
+    knee_height_offset: float = 0.066,
+) -> dict[str, torch.Tensor]:
+    """GPU ベクトル化 3D 解析的 IK で片膝立ち目標脚関節角（左右 12 関節 [rad]）を算出する．
+
+    Parameters
+    ----------
+    heights : torch.Tensor
+        目標骨盤高さコマンド [B] [m]．
+    pitches : torch.Tensor
+        目標骨盤ピッチコマンド [B] [rad]．
+    kneel_side : torch.Tensor
+        片膝立ち方向 [B]（``>= 0`` で左足前・右膝接地，``< 0`` で右足前・左膝接地）．
+    kneel_threshold_height : float
+        片膝立ち遷移開始閾値高さ [m]．
+    height_min : float
+        許容最小ベース高さ [m]．
+    knee_height_offset : float, default=0.070
+        膝リンク接地時の膝関節原点高さ [m]（MJCF メッシュ最下端距離基準）．
+
+    Returns
+    -------
+    dict[str, torch.Tensor]
+        G1 下肢 12 関節名（``left_*`` / ``right_*``）から目標角テンソル [B] への写像．
+    """
+    side = torch.where(kneel_side >= 0.0, 1.0, -1.0)
+    span = max(1e-3, float(kneel_threshold_height) - float(height_min))
+    alpha = torch.clamp((float(kneel_threshold_height) - heights) / span, 0.0, 1.0)
+
+    # IK 内部参照ピッチは前脚 hip_pitch 可動域余裕を保ちつつ deep_min_pitch (<=0.55) へ一致させるため [0.12, 0.58] rad へ射影
+    theta_p = torch.clamp(pitches, min=0.12, max=0.58)
+    sin_tp = torch.sin(theta_p)
+    cos_tp = torch.cos(theta_p)
+    x_hip = _G1_HIP_Z_REL * sin_tp
+    z_hip = heights + _G1_HIP_Z_REL * cos_tp
+
+    # 1. 前脚（支持足）：立位近い垂直脛で足首負荷を軽減＋内寄せ 3D ロール安定化＋足底水平
+    dx_f = 0.185 + 0.015 * alpha
+    dy_f_shift = -0.038 * side
+    dx_rel = dx_f - x_hip
+    dz_rel = _G1_SOLE_Z_OFF - z_hip
+
+    dist_sag = torch.hypot(dx_rel, dz_rel)
+    bf = torch.atan2(dy_f_shift, torch.clamp(dist_sag, min=0.12))
+    cos_bf = torch.clamp(torch.cos(bf), min=0.70)
+    dz_rot = dz_rel / cos_bf
+
+    r2 = dx_rel * dx_rel + dz_rot * dz_rot
+    r_max = _G1_THIGH_LEN + _G1_SHIN_LEN - 5.0e-3
+    r_min = abs(_G1_THIGH_LEN - _G1_SHIN_LEN) + 5.0e-3
+    r = torch.clamp(torch.sqrt(torch.clamp(r2, min=1.0e-8)), min=r_min, max=r_max)
+    r2_safe = r * r
+
+    alpha_leg = torch.atan2(-dx_rel, -dz_rot)
+    cos_b1 = torch.clamp(
+        (_G1_THIGH_LEN**2 + r2_safe - _G1_SHIN_LEN**2) / (2.0 * _G1_THIGH_LEN * r),
+        -1.0,
+        1.0,
+    )
+    b1 = torch.acos(cos_b1)
+    cos_kn = torch.clamp(
+        (_G1_THIGH_LEN**2 + _G1_SHIN_LEN**2 - r2_safe) / (2.0 * _G1_THIGH_LEN * _G1_SHIN_LEN),
+        -1.0,
+        1.0,
+    )
+    kn_f = math.pi - torch.acos(cos_kn)
+    phi1_f = alpha_leg - b1
+    phi2_f = phi1_f + kn_f
+
+    # R_rel = Ry(-theta_p) @ Rx(bf) @ Ry(phi1_f) = Ry(hp_f) @ Rx(hr_f) @ Rz(hy_f)
+    c_bf, s_bf = torch.cos(bf), torch.sin(bf)
+    c_p1, s_p1 = torch.cos(phi1_f), torch.sin(phi1_f)
+    r10 = s_bf * s_p1
+    r11 = c_bf
+    r12 = -s_bf * c_p1
+    # col2 of Rx(bf)@Ry(phi1) is [sin(phi1), -sin(bf)*cos(phi1), cos(bf)*cos(phi1)]
+    c0_2 = s_p1
+    c2_2 = c_bf * c_p1
+    r_02 = cos_tp * c0_2 - sin_tp * c2_2
+    r_12 = r12
+    r_22 = sin_tp * c0_2 + cos_tp * c2_2
+
+    hr_f = torch.asin(torch.clamp(-r_12, -0.999, 0.999))
+    hp_f = torch.atan2(r_02, r_22)
+    hy_f = torch.atan2(r10, r11)
+    ap_f = -phi2_f
+    ar_f = -bf
+
+    # 2. 後脚（膝＋足先両接地）：脛角 phi_shin_r=1.76 rad により膝と足先接触球（z_toe == 0）を同時に接地し，足首負荷も中立付近（ap_r ≈ -0.14 rad）に低減
+    dy_r_shift = 0.02 * side
+    br = torch.asin(torch.clamp(dy_r_shift / _G1_THIGH_LEN, -0.5, 0.5))
+    c_br, s_br = torch.cos(br), torch.sin(br)
+    cos_phi1_r = torch.clamp(-(float(knee_height_offset) - z_hip) / (_G1_THIGH_LEN * c_br), -0.999, 0.999)
+    phi1_r = torch.acos(cos_phi1_r)
+
+    c_pr, s_pr = torch.cos(phi1_r), torch.sin(phi1_r)
+    rr10 = s_br * s_pr
+    rr11 = c_br
+    rr12 = -s_br * c_pr
+    cr0_2 = s_pr
+    cr2_2 = c_br * c_pr
+    rr_02 = cos_tp * cr0_2 - sin_tp * cr2_2
+    rr_22 = sin_tp * cr0_2 + cos_tp * cr2_2
+
+    hr_r = torch.asin(torch.clamp(-rr12, -0.999, 0.999))
+    hp_r = torch.atan2(rr_02, rr_22)
+    hy_r = torch.atan2(rr10, rr11)
+    # G1 MJCF 足首ピッチ中心 -> つま先接触球中心オフセット (dx=+0.12 m, dz=-0.04756 m -> L=0.12908 m, alpha=0.3773 rad, r=0.005 m)
+    shin_len_r = 0.30001
+    toe_len_r = 0.12908
+    toe_alpha_r = 0.3773
+    toe_radius_r = 0.005
+    phi_shin_r = 1.76
+    kn_r = torch.clamp(phi_shin_r - phi1_r, min=0.35, max=2.60)
+    phi_shin_eff = phi1_r + kn_r
+    z_ap_r = float(knee_height_offset) - shin_len_r * torch.cos(phi_shin_eff)
+    rhs_toe = torch.clamp((z_ap_r - toe_radius_r) / toe_len_r, -0.999, 0.999)
+    # 閉形式 Root 1（底屈側つま先接地：可動域中央付近 ap_r ≈ -0.138 rad で足首負荷・限界衝突を回避）
+    phi_foot_r = (float(torch.pi) - torch.asin(rhs_toe)) - toe_alpha_r
+    ap_raw = phi_foot_r - phi_shin_eff
+    ap_r = torch.clamp(torch.atan2(torch.sin(ap_raw), torch.cos(ap_raw)), min=-0.80, max=0.45)
+    ar_r = torch.zeros_like(kn_r)
+
+    is_left_front = kneel_side >= 0.0
+    return {
+        "left_hip_pitch_joint": torch.where(is_left_front, hp_f, hp_r),
+        "left_hip_roll_joint": torch.where(is_left_front, hr_f, hr_r),
+        "left_hip_yaw_joint": torch.where(is_left_front, hy_f, hy_r),
+        "left_knee_joint": torch.where(is_left_front, kn_f, kn_r),
+        "left_ankle_pitch_joint": torch.where(is_left_front, ap_f, ap_r),
+        "left_ankle_roll_joint": torch.where(is_left_front, ar_f, ar_r),
+        "right_hip_pitch_joint": torch.where(is_left_front, hp_r, hp_f),
+        "right_hip_roll_joint": torch.where(is_left_front, hr_r, hr_f),
+        "right_hip_yaw_joint": torch.where(is_left_front, hy_r, hy_f),
+        "right_knee_joint": torch.where(is_left_front, kn_r, kn_f),
+        "right_ankle_pitch_joint": torch.where(is_left_front, ap_r, ap_f),
+        "right_ankle_roll_joint": torch.where(is_left_front, ar_r, ar_f),
+    }
+
+
 _CLOCK_MIRROR_PERM: tuple[int, ...] = (2, 3, 0, 1)
 _MIRROR_SPEC_CACHE: dict[tuple[str, ...], tuple[tuple[int, ...], tuple[float, ...]]] = {}
 
@@ -419,6 +586,8 @@ class UnitreeG1(VecEnv):
         )
         self._squat_relax_act_mask: torch.Tensor | None = None
         self._squat_hip_align_act_mask: torch.Tensor | None = None
+        self._kneel_sagittal_act_mask: torch.Tensor | None = None
+        self._kneel_leg_dof_map: dict[str, int] = {}
         self._upper_pose_scale: torch.Tensor | None = None
         self._action_scale: float = float(self._cfg.get("default_action_scale", self._cfg.get("action_scale", 0.22)))
         self._action_scales: torch.Tensor | None = None
@@ -441,6 +610,10 @@ class UnitreeG1(VecEnv):
         self._right_sh_pitch_idx: int = -1
         self._left_foot_idx: int = -1
         self._right_foot_idx: int = -1
+        self._left_knee_idx: int = -1
+        self._right_knee_idx: int = -1
+        self._left_hip_yaw_idx: int = -1
+        self._right_hip_yaw_idx: int = -1
         self._torso_idx: int = -1
         self._batched_physics_info: bool = False
         self._base_armature: torch.Tensor | None = None
@@ -555,6 +728,22 @@ class UnitreeG1(VecEnv):
                 device=self.device,
                 dtype=torch.bool,
             )
+            self._kneel_sagittal_act_mask = torch.tensor(
+                [
+                    any(k in self._joint_names[i] for k in ("hip_pitch", "knee", "ankle_pitch"))
+                    for i in self._action_indices
+                ]
+                if self._joint_names
+                else [False] * self.num_actions,
+                device=self.device,
+                dtype=torch.bool,
+            )
+            name_to_dof_idx = {name: idx for idx, name in enumerate(self._joint_names)}
+            self._kneel_leg_dof_map = {
+                jname: name_to_dof_idx[jname]
+                for jname in _DEFAULT_KNEEL_LEG_JOINTS
+                if jname in name_to_dof_idx
+            }
 
             height_cfg = self.env_cfg.get("height_commands", {})
             self.enable_height_cmd = bool(height_cfg.get("enabled", False))
@@ -572,12 +761,29 @@ class UnitreeG1(VecEnv):
             self.squat_hip_align_std_min = float(height_cfg.get("squat_hip_align_std_min", 0.0))
             self.standing_knee_min_rad = float(height_cfg.get("standing_knee_min_rad", 0.22))
             self.walking_knee_min_rad = float(height_cfg.get("walking_knee_min_rad", 0.08))
+            self.kneel_enabled = bool(height_cfg.get("kneel_enabled", False))
+            self.kneel_threshold_height = float(
+                height_cfg.get("kneel_threshold_height", min(self.walk_min_height, 0.35))
+            )
+            self.kneel_exit_hysteresis = float(height_cfg.get("kneel_exit_hysteresis", 0.02))
+            self.kneel_prob = float(height_cfg.get("kneel_prob", 0.0))
+            self.kneel_pose_std_sagittal = float(height_cfg.get("kneel_pose_std_sagittal", 0.40))
+            self.kneel_pose_std_lateral = float(height_cfg.get("kneel_pose_std_lateral", 0.18))
+            self.kneel_nominal_feet_distance = float(height_cfg.get("kneel_nominal_feet_distance", 0.182))
+            self.kneel_min_feet_distance = float(height_cfg.get("kneel_min_feet_distance", 0.14))
+            self.kneel_knee_height_offset = float(height_cfg.get("kneel_knee_height_offset", 0.066))
+            self.kneel_ref_slew_rate = float(height_cfg.get("kneel_ref_slew_rate", 2.5))
 
             pitch_cfg = self.env_cfg.get("pitch_commands", {})
             self.enable_pitch_cmd = bool(pitch_cfg.get("enabled", False))
             p_range = pitch_cfg.get("pelvis_pitch", [-0.25, 0.61])
             self.pitch_cmd_range: tuple[float, float] = (float(p_range[0]), float(p_range[1]))
             self.deep_min_pitch = float(pitch_cfg.get("deep_min_pitch", 0.55))
+            self.kneel_pitch_blend_height = float(
+                pitch_cfg.get("kneel_pitch_blend_height", max(self.height_cmd_range[0], self.kneel_threshold_height - 0.03))
+            )
+            self.kneel_min_pitch_start = float(pitch_cfg.get("kneel_min_pitch_start", 0.26))
+            self.kneel_min_pitch_end = float(pitch_cfg.get("kneel_min_pitch_end", 0.14))
             self.pitch_nominal_prob = float(pitch_cfg.get("nominal_prob", 0.25))
             self.pitch_curriculum_start = float(pitch_cfg.get("curriculum_start", 0.3))
             self.pitch_curriculum_iters = max(1, int(pitch_cfg.get("curriculum_iters", 3000)))
@@ -936,6 +1142,8 @@ class UnitreeG1(VecEnv):
             else torch.zeros(self.num_envs, self.num_dofs, device=self.device, dtype=torch.float32)
         )
         self._last_target_dof_pos = base_q
+        self._raw_target_dof_pos = base_q.clone()
+        self._curr_ref_dof_pos = base_q.clone()
         self._current_kp = (
             self._base_kp.unsqueeze(0).expand(self.num_envs, -1).clone()
             if self._base_kp is not None
@@ -970,6 +1178,14 @@ class UnitreeG1(VecEnv):
         self.feet_contact = torch.ones(self.num_envs, 2, device=self.device, dtype=torch.bool)
         self.last_contacts = torch.ones(self.num_envs, 2, device=self.device, dtype=torch.bool)
         self.feet_air_time = torch.zeros(self.num_envs, 2, device=self.device, dtype=torch.float32)
+
+        self.knees_pos = torch.zeros(self.num_envs, 2, 3, device=self.device, dtype=torch.float32)
+        self.knees_vel = torch.zeros(self.num_envs, 2, 3, device=self.device, dtype=torch.float32)
+        self.knees_contact_forces = torch.zeros(self.num_envs, 2, 3, device=self.device, dtype=torch.float32)
+        self.knees_contact = torch.zeros(self.num_envs, 2, device=self.device, dtype=torch.bool)
+        self.last_knee_contacts = torch.zeros(self.num_envs, 2, device=self.device, dtype=torch.bool)
+        self.kneel_side = torch.ones(self.num_envs, device=self.device, dtype=torch.float32)
+        self._is_kneeling_latched = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
 
         self.push_recovery_timer = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         self.push_vis_timer = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
@@ -1151,15 +1367,139 @@ class UnitreeG1(VecEnv):
                 self.obs_history_buf[:, h, :] = single_obs
 
     def _compute_deep_min_pitch(self, heights: torch.Tensor) -> torch.Tensor:
-        """深しゃがみ域（walk_min_height 未満）で要求する最小前傾ピッチ角 [rad] を返す．"""
+        """深しゃがみ域および片膝立ち域で要求する区分線形最小前傾ピッチ角 [rad] を返す．"""
         if not (self.enable_height_cmd and self.walk_min_height > self.height_cmd_range[0] + 1e-4):
             return torch.zeros_like(heights)
+        if self.kneel_enabled and self.kneel_threshold_height > self.height_cmd_range[0] + 1e-4:
+            # 1) 通常しゃがみ域: walk_min_height -> kneel_threshold_height を 0 -> deep_min_pitch
+            squat_span = max(1e-3, self.walk_min_height - self.kneel_threshold_height)
+            squat_alpha = torch.clamp((self.walk_min_height - heights) / squat_span, 0.0, 1.0)
+            p_squat = self.deep_min_pitch * squat_alpha
+
+            # 2) 片膝遷移帯: kneel_threshold_height -> kneel_pitch_blend_height を deep_min_pitch -> kneel_min_pitch_start
+            blend_h = min(self.kneel_threshold_height - 1e-3, self.kneel_pitch_blend_height)
+            blend_span = max(1e-3, self.kneel_threshold_height - blend_h)
+            blend_alpha = torch.clamp((self.kneel_threshold_height - heights) / blend_span, 0.0, 1.0)
+            p_blend = self.deep_min_pitch + (self.kneel_min_pitch_start - self.deep_min_pitch) * blend_alpha
+
+            # 3) 片膝深降下域: kneel_pitch_blend_height -> height_min を kneel_min_pitch_start -> kneel_min_pitch_end
+            low_span = max(1e-3, blend_h - self.height_cmd_range[0])
+            low_alpha = torch.clamp((blend_h - heights) / low_span, 0.0, 1.0)
+            p_low = self.kneel_min_pitch_start + (self.kneel_min_pitch_end - self.kneel_min_pitch_start) * low_alpha
+
+            return torch.where(
+                heights >= self.kneel_threshold_height,
+                p_squat,
+                torch.where(heights >= blend_h, p_blend, p_low),
+            )
+
         deep_alpha = torch.clamp(
             (self.walk_min_height - heights) / max(1e-3, self.walk_min_height - self.height_cmd_range[0]),
             0.0,
             1.0,
         )
         return self.deep_min_pitch * deep_alpha
+
+    def _get_is_kneel_mask(self) -> torch.Tensor:
+        """現在片膝立ちモード（閾値未満またはヒステリシス保持中）の環境ブールマスクを返す．"""
+        if not (self.enable_height_cmd and self.kneel_enabled):
+            return torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        return (self.height_commands < self.kneel_threshold_height) | self._is_kneeling_latched
+
+    def _update_kneel_latch_and_side(
+        self, env_ids: torch.Tensor, allow_feet_tiebreak: bool = True
+    ) -> None:
+        """片膝立ち突入／離脱ヒステリシスおよび支持脚側（kneel_side）のラッチを更新する．"""
+        if env_ids.numel() == 0:
+            return
+        if not (self.enable_height_cmd and self.kneel_enabled):
+            self._is_kneeling_latched[env_ids] = False
+            self.kneel_side[env_ids] = 1.0
+            return
+
+        h = self.height_commands[env_ids]
+        prev_latched = self._is_kneeling_latched[env_ids]
+        exit_h = self.kneel_threshold_height + max(0.0, self.kneel_exit_hysteresis)
+        new_latched = (h < self.kneel_threshold_height) | (prev_latched & (h < exit_h))
+        newly_entering = new_latched & (~prev_latched)
+        if bool(newly_entering.any()):
+            n = int(env_ids.numel())
+            if self.enable_push and self._fixed_height is None:
+                rand_side = torch.where(
+                    torch.rand(n, device=self.device) > 0.5,
+                    torch.ones(n, device=self.device, dtype=torch.float32),
+                    -torch.ones(n, device=self.device, dtype=torch.float32),
+                )
+            else:
+                rand_side = torch.ones(n, device=self.device, dtype=torch.float32)
+
+            if allow_feet_tiebreak and hasattr(self, "feet_pos") and self.feet_pos.numel() > 0:
+                feet_diff_x = quat_rotate_inverse(
+                    self.base_quat[env_ids],
+                    self.feet_pos[env_ids, 0, :] - self.feet_pos[env_ids, 1, :],
+                )[:, 0]
+                chosen_side = torch.where(
+                    feet_diff_x > 0.03,
+                    torch.ones_like(rand_side),
+                    torch.where(feet_diff_x < -0.03, -torch.ones_like(rand_side), rand_side),
+                )
+            else:
+                chosen_side = rand_side
+            self.kneel_side[env_ids] = torch.where(newly_entering, chosen_side, self.kneel_side[env_ids])
+
+        self._is_kneeling_latched[env_ids] = new_latched
+
+    def _compute_kneel_target_dof_pos(
+        self,
+        heights: torch.Tensor | None = None,
+        pitches: torch.Tensor | None = None,
+        kneel_side: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """全環境一括で片膝立ち IK 参照目標関節角 [num_envs, num_dofs] を返す．"""
+        base = self.default_dof_pos.unsqueeze(0).expand(self.num_envs, -1).clone()
+        if not self._kneel_leg_dof_map or len(self._kneel_leg_dof_map) < len(_DEFAULT_KNEEL_LEG_JOINTS):
+            return base
+
+        h_in = self.height_commands if heights is None else heights
+        p_in = (
+            self.pitch_commands
+            if (pitches is None and self.enable_pitch_cmd)
+            else (torch.zeros_like(h_in) if pitches is None else pitches)
+        )
+        side_in = self.kneel_side if kneel_side is None else kneel_side
+        angles = _solve_g1_kneel_leg_angles(
+            heights=h_in,
+            pitches=p_in,
+            kneel_side=side_in,
+            kneel_threshold_height=self.kneel_threshold_height,
+            height_min=self.height_cmd_range[0],
+            knee_height_offset=self.kneel_knee_height_offset,
+        )
+        for jname, jidx in self._kneel_leg_dof_map.items():
+            base[:, jidx] = angles[jname]
+
+        if self._dof_soft_lower_limits is not None and self._dof_soft_upper_limits is not None:
+            base = torch.clamp(
+                base,
+                min=self._dof_soft_lower_limits.unsqueeze(0),
+                max=self._dof_soft_upper_limits.unsqueeze(0),
+            )
+        elif self._dof_lower_limits is not None and self._dof_upper_limits is not None:
+            base = torch.clamp(
+                base,
+                min=self._dof_lower_limits.unsqueeze(0),
+                max=self._dof_upper_limits.unsqueeze(0),
+            )
+        return base
+
+    def _compute_active_ref_dof_pos(self) -> torch.Tensor:
+        """現在の環境モード（通常/しゃがみ: default_dof_pos，片膝立ち: IK 参照角）の基準関節角を返す．"""
+        default_full = self.default_dof_pos.unsqueeze(0).expand(self.num_envs, -1)
+        is_kneel = self._get_is_kneel_mask()
+        if not bool(is_kneel.any()):
+            return default_full
+        kneel_full = self._compute_kneel_target_dof_pos()
+        return torch.where(is_kneel.unsqueeze(1), kneel_full, default_full)
 
     def set_fixed_height(self, height: float | None) -> None:
         """評価時などに全環境の目標ベース高さ [m] を固定し，観測履歴を即時同期する．"""
@@ -1172,7 +1512,9 @@ class UnitreeG1(VecEnv):
             self.enable_push = False
 
         if self._is_env_mode:
+            all_envs = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
             self.height_commands.fill_(self._fixed_height)
+            self._update_kneel_latch_and_side(all_envs, allow_feet_tiebreak=False)
             if self.enable_height_cmd and self._fixed_height < self.walk_min_height - 1e-4:
                 self.commands.zero_()
                 self.is_standing.fill_(True)
@@ -1283,12 +1625,24 @@ class UnitreeG1(VecEnv):
 
         left_link_name = self._cfg.get("left_foot_link_name", "left_ankle_roll_link")
         right_link_name = self._cfg.get("right_foot_link_name", "right_ankle_roll_link")
+        left_knee_name = self._cfg.get("left_knee_link_name", "left_knee_link")
+        right_knee_name = self._cfg.get("right_knee_link_name", "right_knee_link")
+        left_hip_yaw_name = self._cfg.get("left_hip_yaw_link_name", "left_hip_yaw_link")
+        right_hip_yaw_name = self._cfg.get("right_hip_yaw_link_name", "right_hip_yaw_link")
         torso_link_name = self._cfg.get("torso_link_name", "torso_link")
         for idx, link in enumerate(self._entity.links):
             if link.name == left_link_name:
                 self._left_foot_idx = idx
             elif link.name == right_link_name:
                 self._right_foot_idx = idx
+            elif link.name == left_knee_name:
+                self._left_knee_idx = idx
+            elif link.name == right_knee_name:
+                self._right_knee_idx = idx
+            elif link.name == left_hip_yaw_name:
+                self._left_hip_yaw_idx = idx
+            elif link.name == right_hip_yaw_name:
+                self._right_hip_yaw_idx = idx
             elif link.name == torso_link_name:
                 self._torso_idx = idx
         if self._torso_idx < 0:
@@ -2008,6 +2362,10 @@ class UnitreeG1(VecEnv):
         self.feet_ang_vel[bad_ids] = 0.0
         self.feet_contact_forces[bad_ids] = 0.0
         self.feet_contact[bad_ids] = False
+        self.knees_pos[bad_ids] = 0.0
+        self.knees_vel[bad_ids] = 0.0
+        self.knees_contact_forces[bad_ids] = 0.0
+        self.knees_contact[bad_ids] = False
 
     def step(
         self, actions: torch.Tensor
@@ -2041,12 +2399,25 @@ class UnitreeG1(VecEnv):
             elif self._fixed_upper_arm_targets is not None:
                 target_dof_pos[:, self._arm_idx_tensor] = self._fixed_upper_arm_targets.unsqueeze(0)
 
+        target_ref_dof_pos = self._compute_active_ref_dof_pos()
+        if self.kneel_ref_slew_rate > 0.0:
+            max_ref_step = self.kneel_ref_slew_rate * self.dt
+            ref_delta = torch.clamp(
+                target_ref_dof_pos - self._curr_ref_dof_pos,
+                min=-max_ref_step,
+                max=max_ref_step,
+            )
+            self._curr_ref_dof_pos.add_(ref_delta)
+        else:
+            self._curr_ref_dof_pos.copy_(target_ref_dof_pos)
+
         act_idx = self._action_idx_tensor
         target_dof_pos[:, act_idx] = (
-            self.default_dof_pos[act_idx].unsqueeze(0) + self.action_scales[act_idx].unsqueeze(0) * exec_actions
+            self._curr_ref_dof_pos[:, act_idx] + self.action_scales[act_idx].unsqueeze(0) * exec_actions
         )
         if self.enable_push and self.randomize_joint_offset:
             target_dof_pos = target_dof_pos + self._joint_pos_offset
+        self._raw_target_dof_pos.copy_(target_dof_pos)
         if self._dof_lower_limits is not None and self._dof_upper_limits is not None:
             target_dof_pos = torch.clamp(
                 target_dof_pos,
@@ -2118,6 +2489,22 @@ class UnitreeG1(VecEnv):
         self.feet_ang_vel = all_links_ang[:, foot_indices, :]
         self.feet_contact_forces = all_contact_forces[:, foot_indices, :]
         self.feet_contact = self.feet_contact_forces[:, :, 2] > 5.0
+
+        if self._left_knee_idx >= 0 and self._right_knee_idx >= 0:
+            knee_indices = [self._left_knee_idx, self._right_knee_idx]
+            self.knees_pos = all_links_pos[:, knee_indices, :]
+            self.knees_vel = all_links_vel[:, knee_indices, :]
+            kn_cf = all_contact_forces[:, knee_indices, :]
+            # G1 MJCF では膝蓋・大腿遠位接触シェルが hip_yaw_link 側にも属するため両リンクの反力を合算
+            if self._left_hip_yaw_idx >= 0 and self._right_hip_yaw_idx >= 0:
+                kn_cf = kn_cf + all_contact_forces[:, [self._left_hip_yaw_idx, self._right_hip_yaw_idx], :]
+            self.knees_contact_forces = kn_cf
+            self.knees_contact = self.knees_contact_forces[:, :, 2] > 5.0
+        else:
+            self.knees_pos.zero_()
+            self.knees_vel.zero_()
+            self.knees_contact_forces.zero_()
+            self.knees_contact.zero_()
 
         # 発散環境を観測・終了判定・報酬計算前にサニタイズし，reset_idx 前の rew_buf 汚染を防止
         self._sanitize_diverged_physics_states()
@@ -2205,6 +2592,7 @@ class UnitreeG1(VecEnv):
         contact_filt = self.feet_contact | self.last_contacts
         self.feet_air_time = torch.where(contact_filt, torch.zeros_like(self.feet_air_time), self.feet_air_time)
         self.last_contacts.copy_(self.feet_contact)
+        self.last_knee_contacts.copy_(self.knees_contact)
 
         # 終了した環境の自動リセットおよび Eden 性能連動カリキュラムの更新
         env_ids_to_reset = torch.nonzero(self.reset_buf).squeeze(-1)
@@ -2249,6 +2637,8 @@ class UnitreeG1(VecEnv):
         # エピソード開始時の環境別ドメインランダマイゼーション適用およびコマンド・上肢目標の再サンプル
         self._apply_domain_randomization(env_ids)
         self._resample_external_wrench(env_ids)
+        self.feet_pos[env_ids] = 0.0
+        self._is_kneeling_latched[env_ids] = False
         self._resample_commands(env_ids)
 
         # 初期スポーン位置の設定（MJCF 既定値 0.793 m に自動追従．地形指定時はタイルもランダム化）
@@ -2346,6 +2736,16 @@ class UnitreeG1(VecEnv):
         self.feet_contact[env_ids] = True
         self.last_contacts[env_ids] = True
         self.feet_air_time[env_ids] = 0.0
+        self.knees_pos[env_ids, 0, 0] = spawn_positions[:, 0]
+        self.knees_pos[env_ids, 0, 1] = spawn_positions[:, 1] + half_foot_y
+        self.knees_pos[env_ids, 0, 2] = spawn_positions[:, 2] - spawn_z + 0.354
+        self.knees_pos[env_ids, 1, 0] = spawn_positions[:, 0]
+        self.knees_pos[env_ids, 1, 1] = spawn_positions[:, 1] - half_foot_y
+        self.knees_pos[env_ids, 1, 2] = spawn_positions[:, 2] - spawn_z + 0.354
+        self.knees_vel[env_ids] = 0.0
+        self.knees_contact_forces[env_ids] = 0.0
+        self.knees_contact[env_ids] = False
+        self.last_knee_contacts[env_ids] = False
         self.push_recovery_timer[env_ids] = 0.0
         self.push_vis_timer[env_ids] = 0.0
         self.last_push_vel[env_ids] = 0.0
@@ -2357,6 +2757,8 @@ class UnitreeG1(VecEnv):
         self._raw_unclipped_actions[env_ids] = 0.0
         self._action_delay_buf[env_ids] = 0.0
         self._last_target_dof_pos[env_ids] = self.default_dof_pos.unsqueeze(0)
+        self._raw_target_dof_pos[env_ids] = self.default_dof_pos.unsqueeze(0)
+        self._curr_ref_dof_pos[env_ids] = self.default_dof_pos.unsqueeze(0)
         self.episode_length_buf[env_ids] = 0
         self.command_time[env_ids] = 0.0
         self.reset_buf[env_ids] = False
@@ -2394,20 +2796,42 @@ class UnitreeG1(VecEnv):
                 progress = self._get_curriculum_progress(self.height_curriculum_iters)
                 curr_frac = self.height_curriculum_start + (1.0 - self.height_curriculum_start) * progress
                 curr_min_h = max_h - span * curr_frac
-                if curr_min_h < self.walk_min_height - 1e-4 and self.deep_crouch_prob > 0.0:
+                if curr_min_h < self.walk_min_height - 1e-4 and (
+                    self.deep_crouch_prob > 0.0 or (self.kneel_enabled and self.kneel_prob > 0.0)
+                ):
                     u_h = torch.rand(n, device=self.device)
                     nom_mask = u_h < self.height_nominal_prob
-                    deep_mask = (u_h >= self.height_nominal_prob) & (
-                        u_h < self.height_nominal_prob + self.deep_crouch_prob
+                    has_kneel_band = (
+                        self.kneel_enabled
+                        and self.kneel_prob > 0.0
+                        and curr_min_h < (self.kneel_threshold_height - 1e-4)
                     )
-                    h_deep = curr_min_h + torch.rand(n, device=self.device, dtype=torch.float32) * max(
-                        0.0, self.walk_min_height - curr_min_h
-                    )
+                    if has_kneel_band:
+                        kneel_cut = self.height_nominal_prob + self.kneel_prob
+                        deep_cut = kneel_cut + self.deep_crouch_prob
+                        kneel_mask = (u_h >= self.height_nominal_prob) & (u_h < kneel_cut)
+                        deep_mask = (u_h >= kneel_cut) & (u_h < deep_cut)
+                        h_kneel = curr_min_h + torch.rand(n, device=self.device, dtype=torch.float32) * max(
+                            0.0, self.kneel_threshold_height - curr_min_h
+                        )
+                        deep_lo = min(self.walk_min_height, max(curr_min_h, self.kneel_threshold_height))
+                        h_deep = deep_lo + torch.rand(n, device=self.device, dtype=torch.float32) * max(
+                            0.0, self.walk_min_height - deep_lo
+                        )
+                    else:
+                        kneel_mask = torch.zeros(n, device=self.device, dtype=torch.bool)
+                        deep_mask = (u_h >= self.height_nominal_prob) & (
+                            u_h < self.height_nominal_prob + self.deep_crouch_prob
+                        )
+                        h_kneel = torch.full((n,), curr_min_h, device=self.device, dtype=torch.float32)
+                        h_deep = curr_min_h + torch.rand(n, device=self.device, dtype=torch.float32) * max(
+                            0.0, self.walk_min_height - curr_min_h
+                        )
                     walk_lo = min(max_h, self.walk_min_height)
                     h_walk = walk_lo + torch.rand(n, device=self.device, dtype=torch.float32) * max(
                         0.0, max_h - walk_lo
                     )
-                    sampled_h = torch.where(deep_mask, h_deep, h_walk)
+                    sampled_h = torch.where(kneel_mask, h_kneel, torch.where(deep_mask, h_deep, h_walk))
                     self.height_commands[env_ids] = torch.where(
                         nom_mask,
                         torch.full_like(sampled_h, self.nominal_base_height),
@@ -2423,6 +2847,7 @@ class UnitreeG1(VecEnv):
                         torch.full_like(sampled_h, self.nominal_base_height),
                         sampled_h,
                     )
+            self._update_kneel_latch_and_side(env_ids, allow_feet_tiebreak=True)
 
         if self.enable_pitch_cmd:
             if self._fixed_pitch is not None:
@@ -2597,22 +3022,29 @@ class UnitreeG1(VecEnv):
         act_idx = self._action_idx_tensor
         dof_pos_err = self.dof_pos[:, act_idx] - self.default_dof_pos[act_idx].unsqueeze(0)
 
-        # 歩行クロック（通常静止時は [0, 1, 0, 1] として両足支持を明示し，真の外乱ステップ時のみ位相クロックを出力）
+        # 歩行クロック（通常静止時は [0, 1, 0, 1]，片膝立ち時は左右非対称キュー [0, ±1, 0, ∓1] で対称正則化整合）
         lin_vel_xy_sq = torch.sum(torch.square(base_lin_vel_local[:, :2]), dim=1)
-        is_pushed_stand = self.is_standing & (self.push_recovery_timer > 0.0) & (lin_vel_xy_sq > 0.01)
-        active_step_bool = (~self.is_standing) | is_pushed_stand
+        is_kneel = self._get_is_kneel_mask()
+        is_pushed_stand = self.is_standing & (self.push_recovery_timer > 0.0) & (lin_vel_xy_sq > 0.01) & (~is_kneel)
+        active_step_bool = ((~self.is_standing) | is_pushed_stand) & (~is_kneel)
         active_mask = active_step_bool.float().unsqueeze(-1)
         sin_l = torch.sin(self.gait_phase).unsqueeze(-1) * active_mask
+        kneel_cos_l = torch.where(
+            self.kneel_side.unsqueeze(-1) >= 0.0,
+            torch.ones_like(sin_l),
+            -torch.ones_like(sin_l),
+        )
+        kneel_cos_r = -kneel_cos_l
         cos_l = torch.where(
             active_step_bool.unsqueeze(-1),
             torch.cos(self.gait_phase).unsqueeze(-1),
-            torch.ones_like(sin_l),
+            torch.where(is_kneel.unsqueeze(-1), kneel_cos_l, torch.ones_like(sin_l)),
         )
         sin_r = torch.sin(self.gait_phase + math.pi).unsqueeze(-1) * active_mask
         cos_r = torch.where(
             active_step_bool.unsqueeze(-1),
             torch.cos(self.gait_phase + math.pi).unsqueeze(-1),
-            torch.ones_like(sin_r),
+            torch.where(is_kneel.unsqueeze(-1), kneel_cos_r, torch.ones_like(sin_r)),
         )
         clock = torch.cat([sin_l, cos_l, sin_r, cos_r], dim=-1)
 
@@ -2720,6 +3152,44 @@ class UnitreeG1(VecEnv):
         self.obs_history_buf = torch.roll(self.obs_history_buf, shifts=-1, dims=1)
         self.obs_history_buf[:, -1, :] = single_obs
 
+    def _compute_limb_impact_penalties(
+        self,
+        contacts: torch.Tensor,
+        last_contacts: torch.Tensor,
+        contact_forces: torch.Tensor,
+        clear_z: torch.Tensor,
+        vel_z: torch.Tensor,
+        active_mask: torch.Tensor,
+        body_w: float,
+        impact_ratio: float,
+        max_cf: float,
+        near_lo: float,
+        near_hi: float,
+        vel_thresh: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """足底・膝リンク共通の初着地衝撃・過剰反力・近接下降速度ペナルティを算出する．"""
+        first_contact = contacts & (~last_contacts)
+        forces_safe = _bound_finite(contact_forces, _MAX_SAFE_CONTACT_FORCE)
+        force_norm = torch.norm(forces_safe, dim=-1)
+        impact_excess = (
+            torch.clamp(force_norm - impact_ratio * body_w, min=0.0) if body_w > 0.0 else force_norm
+        )
+        force_first = torch.where(first_contact, impact_excess, torch.zeros_like(impact_excess))
+        p_soft_raw = torch.sum(force_first, dim=1)
+        p_soft = torch.where(active_mask, p_soft_raw, torch.zeros_like(p_soft_raw))
+
+        excess_cf = torch.clamp(force_norm - max_cf, min=0.0)
+        p_forces = torch.sum(torch.square(excess_cf), dim=1)
+
+        near_ground = (clear_z >= near_lo) & (clear_z < near_hi) & (~contacts)
+        fast_down = torch.clamp(-vel_z - vel_thresh, min=0.0)
+        p_vel_raw = torch.sum(
+            torch.where(near_ground, torch.square(fast_down), torch.zeros_like(fast_down)),
+            dim=1,
+        )
+        p_vel = torch.where(active_mask, p_vel_raw, torch.zeros_like(p_vel_raw))
+        return p_soft, p_forces, p_vel, force_norm
+
     def _compute_rewards(self) -> None:
         """Unitree G1 歩行強化学習向け報酬群（torso_link 直接姿勢制御・variable_posture・dt スケーリング）を計算する．"""
         w = self.reward_weights
@@ -2741,9 +3211,10 @@ class UnitreeG1(VecEnv):
         )
 
         lin_vel_xy_sq = torch.sum(torch.square(base_lin_vel_local[:, :2]), dim=1)
-        is_pushed_stand = self.is_standing & (self.push_recovery_timer > 0.0) & (lin_vel_xy_sq > 0.01)
+        is_kneel_env = self._get_is_kneel_mask()
+        is_pushed_stand = self.is_standing & (self.push_recovery_timer > 0.0) & (lin_vel_xy_sq > 0.01) & (~is_kneel_env)
         total_cmd = torch.norm(self.commands[:, :2], dim=1) + torch.abs(self.commands[:, 2])
-        active_bool = (total_cmd > self.gait_cmd_threshold) | is_pushed_stand
+        active_bool = ((total_cmd > self.gait_cmd_threshold) | is_pushed_stand) & (~is_kneel_env)
         active_float = active_bool.float()
 
         # 1. コマンド追従報酬（track_linear_velocity / track_angular_velocity / track_base_height）
@@ -2784,9 +3255,10 @@ class UnitreeG1(VecEnv):
                 if math.isfinite(cur_lin_gate):
                     self._curriculum_track_lin_ema = 0.99 * self._curriculum_track_lin_ema + 0.01 * cur_lin_gate
 
-        # 2. 速度領域別ガウス姿勢報酬（lower_body 時は制御対象脚関節のみで評価ししゃがみ時は hip_pitch/knee を緩和）
+        # 2. 速度領域別ガウス姿勢報酬（lower_body 時は制御対象脚関節のみで評価，片膝立ち時は IK 参照角へ切替）
         act_idx = self._action_idx_tensor
-        dof_err = _bound_finite(dof_pos_safe - self.default_dof_pos.unsqueeze(0), _MAX_SAFE_DOF_POS)
+        active_ref_full = self._compute_active_ref_dof_pos()
+        dof_err = _bound_finite(dof_pos_safe - active_ref_full, _MAX_SAFE_DOF_POS)
         dof_err_act = dof_err[:, act_idx]
         standing_mask = ((total_cmd < self.walking_threshold) & (~is_pushed_stand)).float()
         running_mask = ((total_cmd >= self.running_threshold) & (~is_pushed_stand)).float()
@@ -2802,12 +3274,12 @@ class UnitreeG1(VecEnv):
         )
         pose_std_act = pose_std[:, act_idx]
         is_squat_env = (
-            self.height_commands < (self.nominal_base_height - self.squat_pose_std_threshold)
+            (self.height_commands < (self.nominal_base_height - self.squat_pose_std_threshold)) & (~is_kneel_env)
             if self.enable_height_cmd
             else torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         )
         is_pitch_env = (
-            torch.abs(self.pitch_commands) > self.pitch_pose_std_threshold
+            (torch.abs(self.pitch_commands) > self.pitch_pose_std_threshold) & (~is_kneel_env)
             if self.enable_pitch_cmd
             else torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         )
@@ -2831,6 +3303,13 @@ class UnitreeG1(VecEnv):
                     torch.clamp(pose_std_act, min=self.squat_hip_align_std_min),
                     pose_std_act,
                 )
+        if self.kneel_enabled and self._kneel_sagittal_act_mask is not None and bool(is_kneel_env.any()):
+            kneel_std_act = torch.where(
+                self._kneel_sagittal_act_mask.unsqueeze(0),
+                torch.full_like(pose_std_act, self.kneel_pose_std_sagittal),
+                torch.full_like(pose_std_act, self.kneel_pose_std_lateral),
+            )
+            pose_std_act = torch.where(is_kneel_env.unsqueeze(1), kneel_std_act, pose_std_act)
         pose_std_act = torch.clamp(pose_std_act, min=1e-4)
         r_pose = torch.exp(-torch.mean(torch.square(dof_err_act) / torch.square(pose_std_act), dim=1))
 
@@ -2878,12 +3357,21 @@ class UnitreeG1(VecEnv):
             p_track_pelvis_pitch = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
 
         # 6. 静止時関節偏差ペナルティ（stand_still）および上半身維持・トルク飽和抑止
-        #    しゃがみ／前傾時は矢状 3 軸の位置偏差罰を外し，hip_roll/hip_yaw/足首ロール維持と脚関節角速度抑制を課す．
+        #    しゃがみ時は矢状罰を外し，片膝立ち時は高さ遷移中のみ矢状重みを 0.25 へ緩和し収束後は IK 姿勢を保持する．
         stand_bool = ~active_bool
         if (self.enable_height_cmd or self.enable_pitch_cmd) and (
             self._squat_relax_act_mask is not None and bool(self._squat_relax_act_mask.any())
         ):
             stand_pos_weight = (~(is_posture_relaxed.unsqueeze(1) & self._squat_relax_act_mask.unsqueeze(0))).float()
+            if self.kneel_enabled and self._kneel_sagittal_act_mask is not None and bool(is_kneel_env.any()):
+                kneel_in_transition = torch.abs(base_h - self.height_commands) > 0.05
+                kneel_sag_w = torch.where(kneel_in_transition, 0.25, 1.0).unsqueeze(1)
+                kneel_w = torch.where(
+                    self._kneel_sagittal_act_mask.unsqueeze(0),
+                    kneel_sag_w,
+                    torch.ones_like(stand_pos_weight),
+                )
+                stand_pos_weight = torch.where(is_kneel_env.unsqueeze(1), kneel_w, stand_pos_weight)
             p_stand_still_raw = torch.sum(
                 stand_pos_weight * torch.square(dof_err_act) + 0.05 * torch.square(dof_vel_safe[:, act_idx]),
                 dim=1,
@@ -2893,7 +3381,11 @@ class UnitreeG1(VecEnv):
         p_stand_still = torch.where(stand_bool, p_stand_still_raw, torch.zeros_like(p_stand_still_raw))
 
         if self._arm_static_idx_tensor is not None and self._arm_static_idx_tensor.numel() > 0:
-            p_upper_body_dev = torch.sum(torch.square(dof_err[:, self._arm_static_idx_tensor]), dim=1)
+            upper_err = _bound_finite(
+                dof_pos_safe[:, self._arm_static_idx_tensor] - self.default_dof_pos[self._arm_static_idx_tensor].unsqueeze(0),
+                _MAX_SAFE_DOF_POS,
+            )
+            p_upper_body_dev = torch.sum(torch.square(upper_err), dim=1)
         else:
             p_upper_body_dev = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
 
@@ -2940,19 +3432,127 @@ class UnitreeG1(VecEnv):
         p_foot_slip_raw = torch.sum(feet_vel_xy_sq_contact, dim=1)
         p_foot_slip = torch.where(active_bool, p_foot_slip_raw, torch.zeros_like(p_foot_slip_raw))
 
-        first_contact = self.feet_contact & (~self.last_contacts)
-        feet_contact_forces_safe = _bound_finite(self.feet_contact_forces, _MAX_SAFE_CONTACT_FORCE)
-        foot_force_norm = torch.norm(feet_contact_forces_safe, dim=-1)
-        foot_force_first = torch.where(first_contact, foot_force_norm, torch.zeros_like(foot_force_norm))
-        p_soft_landing_raw = torch.sum(foot_force_first, dim=1)
-        p_soft_landing = torch.where(active_bool, p_soft_landing_raw, torch.zeros_like(p_soft_landing_raw))
+        body_w = float(w.get("body_weight_n", 0.0))
+        max_cf = float(w.get("max_contact_force", 450.0))
+        feet_vz = _bound_finite(self.feet_vel[:, :, 2], _MAX_SAFE_FEET_VEL)
+        p_soft_landing, p_feet_contact_forces, p_landing_vel, foot_force_norm = self._compute_limb_impact_penalties(
+            contacts=self.feet_contact,
+            last_contacts=self.last_contacts,
+            contact_forces=self.feet_contact_forces,
+            clear_z=feet_clear_z,
+            vel_z=feet_vz,
+            active_mask=active_bool,
+            body_w=body_w,
+            impact_ratio=0.8,
+            max_cf=max_cf,
+            near_lo=-0.005,
+            near_hi=0.045,
+            vel_thresh=0.15,
+        )
 
-        # 8. 制御滑らかさ・物理可動域・ベース高さ・左右足間幅の正則化
+        # 7b. 膝リンク接地保護・片膝支持報酬（実機膝カバー保護および不要膝引きずり抑止）
+        if self._left_knee_idx >= 0 and self._right_knee_idx >= 0:
+            knees_pos_safe = _bound_finite(self.knees_pos, _MAX_SAFE_BASE_POS_OFFSET)
+            if self._terrain is not None:
+                kn_terr_z = torch.stack(
+                    [
+                        self._terrain.get_heights(knees_pos_safe[:, 0, :2]),
+                        self._terrain.get_heights(knees_pos_safe[:, 1, :2]),
+                    ],
+                    dim=1,
+                )
+            else:
+                kn_terr_z = 0.0
+            knees_clear_z = _bound_finite(
+                (knees_pos_safe[:, :, 2] - kn_terr_z) - self.kneel_knee_height_offset,
+                _MAX_SAFE_FEET_CLEAR_Z,
+            )
+            knees_vz = _bound_finite(self.knees_vel[:, :, 2], _MAX_SAFE_FEET_VEL)
+            max_knee_cf = float(w.get("max_knee_contact_force", 260.0))
+            always_on = torch.ones_like(active_bool)
+            (
+                p_knee_soft_landing,
+                p_knee_contact_forces,
+                p_knee_landing_vel,
+                knee_force_norm,
+            ) = self._compute_limb_impact_penalties(
+                contacts=self.knees_contact,
+                last_contacts=self.last_knee_contacts,
+                contact_forces=self.knees_contact_forces,
+                clear_z=knees_clear_z,
+                vel_z=knees_vz,
+                active_mask=always_on,
+                body_w=body_w,
+                impact_ratio=0.5,
+                max_cf=max_knee_cf,
+                near_lo=-0.010,
+                near_hi=0.060,
+                vel_thresh=0.12,
+            )
+            rear_knee_is_left = self.kneel_side < 0.0
+            rear_knee_mask = torch.stack([rear_knee_is_left, ~rear_knee_is_left], dim=1)
+            kneel_soft_mask = rear_knee_mask & self.knees_contact & (knee_force_norm <= max_knee_cf)
+            rear_knee_ok = kneel_soft_mask.any(dim=1).float()
+            rear_toe_ok = (rear_knee_mask & self.feet_contact & (foot_force_norm <= max_cf)).any(dim=1).float()
+            # 後膝の柔らかな接地（0.75）を前提とし，後足つま先も同時に柔接地したとき満点（1.0）を与える
+            r_kneel_contact = torch.where(
+                is_kneel_env,
+                rear_knee_ok * (0.75 + 0.25 * rear_toe_ok),
+                torch.zeros(self.num_envs, device=self.device, dtype=torch.float32),
+            )
+            bad_knees = torch.where(is_kneel_env.unsqueeze(1), self.knees_contact & (~rear_knee_mask), self.knees_contact)
+            p_undesired_knee_contact = torch.sum(bad_knees.float(), dim=1)
+        else:
+            p_knee_soft_landing = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+            p_knee_contact_forces = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+            p_knee_landing_vel = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+            r_kneel_contact = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+            p_undesired_knee_contact = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+
+        feet_proj_g = get_gravity_orientation(self.feet_quat.reshape(-1, 4)).reshape(self.num_envs, 2, 3)
+        foot_tilt_sq = torch.sum(torch.square(feet_proj_g[:, :, :2]), dim=-1)
+        front_foot_is_left = self.kneel_side >= 0.0
+        kneel_flat_mask = torch.stack([front_foot_is_left, ~front_foot_is_left], dim=1)
+        foot_flat_mask = torch.where(
+            is_kneel_env.unsqueeze(1),
+            kneel_flat_mask,
+            self.feet_contact | (~active_bool).unsqueeze(1),
+        )
+        p_feet_orientation = torch.sum(
+            torch.where(foot_flat_mask, foot_tilt_sq, torch.zeros_like(foot_tilt_sq)),
+            dim=1,
+        )
+
+        stand_air_pen_biped = torch.sum((1.0 - self.feet_contact.float()) + feet_vel_xy_sq, dim=1)
+        if self.kneel_enabled and self._left_knee_idx >= 0 and self._right_knee_idx >= 0 and bool(is_kneel_env.any()):
+            front_idx = torch.where(front_foot_is_left, 0, 1)
+            rear_idx = 1 - front_idx
+            front_foot_pen = (1.0 - self.feet_contact[self._env_indices, front_idx].float()) + feet_vel_xy_sq[
+                self._env_indices, front_idx
+            ]
+            knees_vel_xy = _bound_finite(self.knees_vel[:, :, :2], _MAX_SAFE_FEET_VEL)
+            knees_vel_xy_sq = torch.sum(torch.square(knees_vel_xy), dim=-1)
+            rear_knee_pen = (1.0 - self.knees_contact[self._env_indices, rear_idx].float()) + knees_vel_xy_sq[
+                self._env_indices, rear_idx
+            ]
+            stand_air_pen = torch.where(is_kneel_env, front_foot_pen + rear_knee_pen, stand_air_pen_biped)
+        else:
+            stand_air_pen = stand_air_pen_biped
+        p_stand_still_feet = torch.where(stand_bool, stand_air_pen, torch.zeros_like(stand_air_pen))
+
+        # 8. 制御滑らかさ・物理可動域・生目標飽和超過・ベース高さ・左右足間幅の正則化
         p_action_rate = torch.sum(torch.square(self.actions - self.last_actions), dim=1)
         p_raw_action_excess = torch.sum(
             torch.square(torch.clamp(torch.abs(self._raw_unclipped_actions) - 10.0, min=0.0)),
             dim=1,
         )
+        if self._dof_lower_limits is not None and self._dof_upper_limits is not None:
+            raw_tgt_act = self._raw_target_dof_pos[:, act_idx]
+            tgt_out_low = torch.clamp(self._dof_lower_limits[act_idx].unsqueeze(0) - raw_tgt_act, min=0.0)
+            tgt_out_high = torch.clamp(raw_tgt_act - self._dof_upper_limits[act_idx].unsqueeze(0), min=0.0)
+            p_target_limit_excess = torch.sum(torch.square(tgt_out_low) + torch.square(tgt_out_high), dim=1)
+        else:
+            p_target_limit_excess = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
         if self._knee_idx_tensor is not None and self._knee_idx_tensor.numel() > 0:
             min_knee_req = torch.where(
                 active_bool,
@@ -2999,11 +3599,21 @@ class UnitreeG1(VecEnv):
             toe_y = _bound_finite(quat_rotate_inverse(self.base_quat, l_toe_w - r_toe_w)[:, 1], _MAX_SAFE_FEET_DIST)
             heel_y = _bound_finite(quat_rotate_inverse(self.base_quat, l_heel_w - r_heel_w)[:, 1], _MAX_SAFE_FEET_DIST)
             min_lat = torch.minimum(ankle_y, torch.minimum(toe_y, heel_y))
-            dist_under = torch.clamp(self.min_feet_distance - min_lat, min=0.0)
+            eff_nom_dist = torch.where(
+                is_kneel_env,
+                torch.full((self.num_envs,), self.kneel_nominal_feet_distance, device=self.device, dtype=torch.float32),
+                torch.full((self.num_envs,), self.nominal_feet_distance, device=self.device, dtype=torch.float32),
+            )
+            eff_min_dist = torch.where(
+                is_kneel_env,
+                torch.full((self.num_envs,), self.kneel_min_feet_distance, device=self.device, dtype=torch.float32),
+                torch.full((self.num_envs,), self.min_feet_distance, device=self.device, dtype=torch.float32),
+            )
+            dist_under = torch.clamp(eff_min_dist - min_lat, min=0.0)
             p_feet_distance = (
-                torch.square(ankle_y - self.nominal_feet_distance)
-                + 0.5 * torch.square(toe_y - self.nominal_feet_distance)
-                + 0.5 * torch.square(heel_y - self.nominal_feet_distance)
+                torch.square(ankle_y - eff_nom_dist)
+                + 0.5 * torch.square(toe_y - eff_nom_dist)
+                + 0.5 * torch.square(heel_y - eff_nom_dist)
                 + 4.0 * torch.square(dist_under)
             )
         else:
@@ -3025,22 +3635,36 @@ class UnitreeG1(VecEnv):
             + float(w.get("pelvis_orientation_l2", -0.5)) * p_pelvis_orientation
             + float(w.get("body_ang_vel", -0.05)) * p_body_ang_vel
             + float(w.get("stand_still", -1.0)) * p_stand_still
+            + float(w.get("stand_still_feet_l2", 0.0)) * p_stand_still_feet
+            + float(w.get("feet_orientation_l2", 0.0)) * p_feet_orientation
             + float(w.get("upper_body_deviation_l2", -2.0)) * p_upper_body_dev
             + float(w.get("arm_pitch_swing_tracking_l2", -0.5)) * p_arm_pitch_swing
             + float(w.get("torque_saturation_l2", -0.5)) * p_torque_sat
             + float(w.get("foot_clearance", -1.0)) * p_foot_clearance
             + float(w.get("foot_slip", -0.25)) * p_foot_slip
             + float(w.get("soft_landing", -0.001)) * p_soft_landing
+            + float(w.get("feet_contact_forces_l2", 0.0)) * p_feet_contact_forces
+            + float(w.get("landing_vel_l2", 0.0)) * p_landing_vel
             + float(w.get("action_rate_l2", -0.05)) * p_action_rate
             + float(w.get("raw_action_excess_l2", 0.0)) * p_raw_action_excess
+            + float(w.get("target_limit_excess_l2", 0.0)) * p_target_limit_excess
             + float(w.get("knee_min_angle_l2", 0.0)) * p_knee_min_angle
             + float(w.get("joint_acc_l2", -2.5e-7)) * p_joint_acc
             + float(w.get("joint_pos_limits", -10.0)) * p_joint_pos_limits
             + float(w.get("joint_torques_l2", -1.0e-5)) * p_joint_torques
             + float(w.get("base_height_l2", -2.0)) * p_base_height
             + float(w.get("feet_distance", -0.5)) * p_feet_distance
+            + float(w.get("kneel_contact", 0.0)) * r_kneel_contact
+            + float(w.get("undesired_knee_contact", 0.0)) * p_undesired_knee_contact
+            + float(w.get("knee_soft_landing", 0.0)) * p_knee_soft_landing
+            + float(w.get("knee_contact_forces_l2", 0.0)) * p_knee_contact_forces
+            + float(w.get("knee_landing_vel_l2", 0.0)) * p_knee_landing_vel
             + float(w.get("termination_penalty", -200.0)) * is_fallen
         )
+        if self.kneel_enabled:
+            self.extras["kneel_frac"] = float(is_kneel_env.float().mean().item())
+            if bool(is_kneel_env.any()):
+                self.extras["kneel_rear_contact_frac"] = float(r_kneel_contact[is_kneel_env].mean().item())
         raw_rew = step_reward * self.dt
         rew_nonfinite = ~torch.isfinite(raw_rew)
         diverged_buf = getattr(
